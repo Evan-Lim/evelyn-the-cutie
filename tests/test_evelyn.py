@@ -418,20 +418,74 @@ class TestPrivacyFirewallAndGroupTriggers(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((trig, chime), (None, False))
 
-    def test_bots_are_ignored_even_when_mentioning_evelyn(self) -> None:
+    def test_bots_can_banter_with_silent_anti_runaway_caps(self) -> None:
         rt = handlers_group._get_group_runtime(-100777)
+
+        # Turn 1: another bot talks (even without mentioning Evelyn) -> allowed
         trig, chime = handlers_group.decide_group_trigger(
-            text="hey @evelyn_bot evelyn talk to me",
+            text="Matthias is being silly again while Evan is awesome!",
+            sender_id=222,
+            sender_is_bot=True,
+            bot_id=111,
+            bot_username="evelyn_bot",
+            reply_to_user_id=None,
+            runtime=rt,
+            now_mono=1000.0,
+            can_chime_quota=True,
+        )
+        self.assertEqual((trig, chime), ("bot_banter", True))
+
+        # Simulate reply 1 at t=1000
+        rt["last_reply_mono"] = 1000.0
+        rt["last_bot_reply_mono"] = 1000.0
+        rt["consecutive_bot_replies"] = 1
+        rt["bot_reply_timestamps"].append(1000.0)
+
+        # Too fast (<30s cooldown) -> silently blocked
+        trig, _ = handlers_group.decide_group_trigger(
+            text="hey evelyn reply fast",
             sender_id=222,
             sender_is_bot=True,
             bot_id=111,
             bot_username="evelyn_bot",
             reply_to_user_id=111,
             runtime=rt,
-            now_mono=1000.0,
+            now_mono=1010.0,
             can_chime_quota=True,
         )
-        self.assertEqual((trig, chime), (None, False))
+        self.assertIsNone(trig)
+
+        # After 30s -> turn 2 allowed
+        trig, _ = handlers_group.decide_group_trigger(
+            text="hey evelyn what do you think",
+            sender_id=222,
+            sender_is_bot=True,
+            bot_id=111,
+            bot_username="evelyn_bot",
+            reply_to_user_id=111,
+            runtime=rt,
+            now_mono=1040.0,
+            can_chime_quota=True,
+        )
+        self.assertEqual(trig, "reply_to_bot")
+
+        # Turn 3 without a human in between -> silently blocked (anti-runaway!)
+        rt["last_reply_mono"] = 1040.0
+        rt["last_bot_reply_mono"] = 1040.0
+        rt["consecutive_bot_replies"] = 2
+        rt["bot_reply_timestamps"].append(1040.0)
+        trig, _ = handlers_group.decide_group_trigger(
+            text="evelyn keep going forever!",
+            sender_id=222,
+            sender_is_bot=True,
+            bot_id=111,
+            bot_username="evelyn_bot",
+            reply_to_user_id=111,
+            runtime=rt,
+            now_mono=1200.0,
+            can_chime_quota=True,
+        )
+        self.assertIsNone(trig)
 
 
 class TestLegacyMigration(unittest.TestCase):
