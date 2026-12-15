@@ -18,6 +18,7 @@ from telegram import Message, Update
 from telegram.ext import ContextTypes
 
 from core import config
+from core.bridge import notify_peer_bot
 from core.llm import (
     ask_group_gemini,
     clean_for_history,
@@ -112,7 +113,7 @@ def _extract_reply_context(
     if not raw_snippet:
         placeholder = _extract_non_text_placeholder(replied)
         raw_snippet = placeholder or ""
-    snippet = raw_snippet[:70] + ("..." if len(raw_snippet) > 70 else "")
+    snippet = raw_snippet[:300] + ("..." if len(raw_snippet) > 300 else "")
     return {"speaker": target_speaker, "snippet": snippet}
 
 
@@ -403,6 +404,14 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 continue
             if target_chat_id == chat.id:
                 sent_any_in_current_group = True
+                if config.PEER_BOT_WEBHOOK_URL:
+                    await notify_peer_bot(
+                        chat_id=chat.id,
+                        chat_title=group_title,
+                        sender_id=bot_id or 0,
+                        sender_username=bot_username,
+                        text=sent_text,
+                    )
 
             evelyn_now = datetime.now(config.TIMEZONE)
             append_shared_message(
@@ -440,6 +449,197 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 runtime["consecutive_followups"] = runtime.get("consecutive_followups", 0) + 1
             else:
                 runtime["consecutive_followups"] = 0
+
+
+async def handle_bridged_bot_message(
+    bot,
+    bot_data: dict[str, Any],
+    payload: dict[str, Any],
+) -> bool:
+    """
+    Processes a peer bot's group message delivered via the HTTP webhook bridge.
+    Always buffers into shared_stream.json (0 API calls) and respects silent anti-runaway caps.
+    Returns True if Evelyn replied in Telegram, False otherwise.
+    """
+    chat_id = int(payload["chat_id"])
+    sender_id = int(payload["sender_id"])
+    sender_name = str(payload["sender_name"]).strip()
+    sender_username = str(payload.get("sender_username") or "").lstrip("@").strip()
+    raw_text = str(payload["text"]).strip()
+    reply_msg_id = payload.get("message_id")
+
+    bot_id: int | None = bot_data.get("bot_id")
+    bot_username: str = bot_data.get("bot_username") or ""
+    if bot_id is not None and sender_id == bot_id:
+        return False
+
+    now = datetime.now(config.TIMEZONE)
+    time_label = now.strftime("%I:%M %p").lstrip("0")
+
+    async with get_chat_lock("shared_stream"):
+        known_groups = load_groups()
+        group_title = (
+            str(payload.get("chat_title") or "").strip()
+            or known_groups.get(str(chat_id), {}).get("title")
+            or f"Group {chat_id}"
+        )
+        chat_label = f"Group: {group_title}"
+
+        user_record = upsert_user(
+            sender_id,
+            first_name=sender_name,
+            username=sender_username,
+            is_bot=True,
+            now=now,
+        )
+        runtime = _get_group_runtime(chat_id)
+
+        entry = {
+            "ts": now.isoformat(),
+            "time_label": time_label,
+            "chat_id": chat_id,
+            "chat_type": "group",
+            "chat_label": chat_label,
+            "user_id": sender_id,
+            "speaker": user_record["display_name"],
+            "username": user_record["username"],
+            "role": "bot",
+            "text": raw_text,
+            "reply_to": None,
+        }
+        messages = append_shared_message(entry)
+
+        rp_active = roleplay_tracker.update(f"group_{chat_id}", raw_text)
+        rp_hint = roleplay_tracker.mode_hint(rp_active)
+
+        now_mono = time.monotonic()
+        trigger, is_chime_in = decide_group_trigger(
+            text=raw_text,
+            sender_id=sender_id,
+            sender_is_bot=True,
+            bot_id=bot_id,
+            bot_username=bot_username,
+            reply_to_user_id=None,
+            runtime=runtime,
+            now_mono=now_mono,
+            can_chime_quota=quota_manager.can_use_daily("group_chime"),
+        )
+        if not trigger:
+            return False
+
+        participant_ids = {
+            int(m["user_id"])
+            for m in messages
+            if isinstance(m.get("user_id"), int)
+            and m.get("role") != "evelyn"
+            and (m.get("chat_id") == chat_id or m.get("user_id") == config.OWNER_USER_ID)
+        }
+        directory = get_participant_directory(participant_ids)
+        speaker_name = user_record["display_name"]
+        kl_time_str = now.strftime("%A, %I:%M %p")
+
+        next_turn = int(runtime.get("consecutive_bot_replies", 0)) + 1
+        bot_wrap_hint = (
+            "\n[Keep this reply short and naturally conclusive without asking a question back.]"
+            if next_turn >= config.GROUP_MAX_BOT_EXCHANGE_TURNS
+            else ""
+        )
+        trigger_note = (
+            f"[CURRENT CHAT: {chat_label} | KL time: {kl_time_str}]\n{rp_hint}\n"
+            f"[Latest message is from peer bot {speaker_name} in the group. Chat back naturally and playfully "
+            "in 1 to 2 short texts, or output strictly SKIP if there is nothing natural to add.]"
+            f"{bot_wrap_hint}"
+        )
+
+        try:
+            reply = await ask_group_gemini(
+                messages,
+                participant_directory=directory,
+                trigger_note=trigger_note,
+                is_chime_in=is_chime_in,
+            )
+        except Exception as exc:
+            logger.warning("Bridged bot Gemini call failed (chat=%s): %s", chat_id, exc)
+            return False
+
+        if not reply:
+            return False
+        cleaned_check = clean_reply(reply)
+        if not cleaned_check or cleaned_check.upper() == "SKIP":
+            return False
+
+        routed = parse_routed_messages(
+            reply,
+            default_chat_id=chat_id,
+            default_chat_type="group",
+            default_chat_label=chat_label,
+            known_groups=known_groups,
+            allow_cross_chat=False,
+        )
+        if not routed:
+            return False
+
+        segment_text = routed[0][3]
+        if clean_reply(segment_text).upper() == "SKIP":
+            return False
+
+        try:
+            sent_text = await send_bubbles(
+                bot,
+                chat_id,
+                segment_text,
+                reply_to_message_id=reply_msg_id,
+            )
+        except Exception as send_exc:
+            # Retry without reply_to_message_id if message_id was invalid/deleted
+            if reply_msg_id is not None:
+                try:
+                    sent_text = await send_bubbles(bot, chat_id, segment_text)
+                except Exception as retry_exc:
+                    logger.warning("Failed sending bridged reply to %s: %s", chat_id, retry_exc)
+                    return False
+            else:
+                logger.warning("Failed sending bridged reply to %s: %s", chat_id, send_exc)
+                return False
+
+        if not sent_text:
+            return False
+
+        evelyn_now = datetime.now(config.TIMEZONE)
+        append_shared_message(
+            {
+                "ts": evelyn_now.isoformat(),
+                "time_label": evelyn_now.strftime("%I:%M %p").lstrip("0"),
+                "chat_id": chat_id,
+                "chat_type": "group",
+                "chat_label": chat_label,
+                "user_id": bot_id or 0,
+                "speaker": "Evelyn",
+                "username": bot_username,
+                "role": "evelyn",
+                "text": clean_for_history(segment_text),
+                "reply_to": {"speaker": speaker_name, "snippet": raw_text[:120]},
+            }
+        )
+
+        now_done = time.monotonic()
+        runtime["last_reply_mono"] = now_done
+        runtime["last_target_user_id"] = sender_id
+        runtime["consecutive_bot_replies"] = next_turn
+        runtime["last_bot_reply_mono"] = now_done
+        hourly_ts = _prune_hourly_bot_replies(runtime, now_done)
+        hourly_ts.append(now_done)
+        runtime["consecutive_followups"] = 0
+
+        if config.PEER_BOT_WEBHOOK_URL:
+            await notify_peer_bot(
+                chat_id=chat_id,
+                chat_title=group_title,
+                sender_id=bot_id or 0,
+                sender_username=bot_username,
+                text=sent_text,
+            )
+        return True
 
 
 async def groupinfo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

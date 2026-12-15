@@ -12,6 +12,7 @@ from telegram import (
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
 from core import config
+from core.bridge import start_bridge_server, stop_bridge_server
 from core.handlers_dm import (
     add_task_command,
     alias_command,
@@ -28,7 +29,11 @@ from core.handlers_dm import (
     status_command,
     tasks_command,
 )
-from core.handlers_group import groupinfo_command, handle_group_message
+from core.handlers_group import (
+    groupinfo_command,
+    handle_bridged_bot_message,
+    handle_group_message,
+)
 from core.scheduler import exact_schedule_tick, random_progress_check
 from core.storage import migrate_legacy_files
 
@@ -76,6 +81,17 @@ async def post_init(app: Application) -> None:
         scope=BotCommandScopeAllGroupChats(),
     )
 
+    # Optional authenticated HTTP webhook bridge for direct bot-to-bot banter
+    async def _on_bridged_message(payload: dict) -> None:
+        await handle_bridged_bot_message(app.bot, app.bot_data, payload)
+
+    app.bot_data["bridge_runner"] = await start_bridge_server(_on_bridged_message)
+
+
+async def post_shutdown(app: Application) -> None:
+    """Cleanly stops the optional bot-to-bot HTTP bridge server."""
+    await stop_bridge_server(app.bot_data.get("bridge_runner"))
+
 
 def build_application() -> Application:
     if not config.TELEGRAM_TOKEN:
@@ -85,7 +101,13 @@ def build_application() -> Application:
 
     migrate_legacy_files()
 
-    app = Application.builder().token(config.TELEGRAM_TOKEN).post_init(post_init).build()
+    app = (
+        Application.builder()
+        .token(config.TELEGRAM_TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
 
     # Shared /help & /start (routes cleanly by chat type)
     app.add_handler(CommandHandler("start", help_command))

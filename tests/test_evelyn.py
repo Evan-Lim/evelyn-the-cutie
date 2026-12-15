@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from core import config, handlers_dm, handlers_group, llm, prompts, storage
+from core import bridge, config, handlers_dm, handlers_group, llm, prompts, storage
 from core.quota import QuotaManager
 from core.roleplay import RoleplayTracker
 
@@ -488,6 +488,63 @@ class TestPrivacyFirewallAndGroupTriggers(unittest.IsolatedAsyncioTestCase):
             can_chime_quota=True,
         )
         self.assertIsNone(trig)
+
+
+class TestBotBridgeWebhook(unittest.IsolatedAsyncioTestCase):
+    async def test_bridge_health_auth_and_dispatch(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+
+        received: list[dict] = []
+
+        async def _cb(payload: dict) -> None:
+            received.append(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            groups_file = tmp_path / "groups.json"
+            groups_file.write_text(
+                '{"-1005957350263": {"chat_id": -1005957350263, "title": "AI Group"}}',
+                encoding="utf-8",
+            )
+            with patch.object(config, "GROUPS_FILE", groups_file):
+                app = bridge.create_bridge_app(_cb, secret="super_secret_123")
+                async with TestClient(TestServer(app)) as client:
+                    # 1) Health check
+                    r_health = await client.get("/bridge/health")
+                    self.assertEqual(r_health.status, 200)
+
+                    # 2) Missing/wrong secret -> 401
+                    r_unauth = await client.post(
+                        "/bridge/message",
+                        headers={"X-Bridge-Secret": "wrong"},
+                        json={"chat_id": -1005957350263, "sender_name": "BigFish", "text": "hi"},
+                    )
+                    self.assertEqual(r_unauth.status, 401)
+
+                    # 3) Unknown group -> 403
+                    r_unknown = await client.post(
+                        "/bridge/message",
+                        headers={"X-Bridge-Secret": "super_secret_123"},
+                        json={"chat_id": -1009999999, "sender_name": "BigFish", "text": "hi"},
+                    )
+                    self.assertEqual(r_unknown.status, 403)
+
+                    # 4) Valid group & secret -> 202 and dispatched
+                    r_ok = await client.post(
+                        "/bridge/message",
+                        headers={"X-Bridge-Secret": "super_secret_123"},
+                        json={
+                            "chat_id": -1005957350263,
+                            "sender_name": "大肥鱼",
+                            "sender_username": "bigfish121_bot",
+                            "text": "hello evelyn!",
+                        },
+                    )
+                    self.assertEqual(r_ok.status, 202)
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(len(received), 1)
+                    self.assertEqual(received[0]["sender_name"], "大肥鱼")
+                    self.assertEqual(received[0]["chat_id"], -1005957350263)
 
 
 class TestLegacyMigration(unittest.TestCase):

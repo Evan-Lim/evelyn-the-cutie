@@ -81,3 +81,11 @@ To allow Evelyn to read group context and respond to her name or chime in natura
 1. Open `@BotFather` -> `/mybots` -> select your bot -> **Bot Settings** -> **Allow Groups?** -> **Turn groups on**.
 2. **Bot Settings** -> **Group Privacy** -> **Turn off** (disable Privacy Mode).
 3. If the bot was already in a group before disabling Privacy Mode, remove and re-add it so Telegram refreshes message visibility.
+
+## Bot-to-Bot Webhook Bridge (Optional)
+
+Because Telegram's Bot API hides messages between bots server-side, Evelyn includes an optional authenticated HTTP webhook bridge (`core/bridge.py`) so trusted peer bots in the same group can exchange messages directly while still enforcing Evelyn's silent anti-runaway limits (max 2 consecutive bot replies per human turn, 30s cooldown, max 6/hour).
+
+- **Inbound endpoint:** `POST /bridge/message` with header `X-Bridge-Secret: <BRIDGE_SECRET>` and JSON `{"chat_id": -100..., "sender_name": "PeerBot", "text": "hello!"}`
+- **Health endpoint:** `GET /bridge/health`
+- **Outbound relay:** Set `PEER_BOT_WEBHOOK_URL` in `.env` so Evelyn automatically POSTs her group replies to the peer bot as well.

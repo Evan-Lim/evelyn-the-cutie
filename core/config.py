@@ -84,6 +84,14 @@ GROUP_MAX_BOT_EXCHANGE_TURNS: int = 2
 GROUP_BOT_REPLY_COOLDOWN_SECONDS: float = 30.0
 GROUP_BOT_MAX_REPLIES_PER_HOUR: int = 6
 
+# Bot-to-Bot HTTP Webhook Bridge (Option 2)
+BRIDGE_ENABLED: bool = _parse_bool(os.getenv("BRIDGE_ENABLED", "false"), default=False)
+BRIDGE_HOST: str = os.getenv("BRIDGE_HOST", "0.0.0.0").strip() or "0.0.0.0"
+BRIDGE_PORT: int = int(os.getenv("BRIDGE_PORT", "8765"))
+BRIDGE_SECRET: str = os.getenv("BRIDGE_SECRET", "").strip()
+PEER_BOT_WEBHOOK_URL: str = os.getenv("PEER_BOT_WEBHOOK_URL", "").strip()
+PEER_BOT_WEBHOOK_SECRET: str = os.getenv("PEER_BOT_WEBHOOK_SECRET", "").strip() or BRIDGE_SECRET
+
 # Storage Paths
 DATA_DIR: Path = BASE_DIR / "data"
 CHATS_DIR: Path = DATA_DIR / "chats"
