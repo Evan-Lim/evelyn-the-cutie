@@ -140,13 +140,29 @@ class TestCrossChatRoutingAndBubbles(unittest.TestCase):
             "-1005957350263": {"chat_id": -1005957350263, "title": "AI测试聊天区"},
             "-5203709899": {"chat_id": -5203709899, "title": "the space but its on telegram"},
         }
-        # Normal casual DM chat MUST NOT enable cross-chat routing
-        self.assertFalse(llm.wants_cross_chat_routing("wait connecting telegram directly to the outbox?", known))
-        self.assertFalse(llm.wants_cross_chat_routing("heyyy how are you doing today", known))
-        # Explicit Owner requests MUST enable cross-chat routing
-        self.assertTrue(llm.wants_cross_chat_routing("reply to wen feng in the ai group", known))
-        self.assertTrue(llm.wants_cross_chat_routing("tell the space group i am coming", known))
-        self.assertTrue(llm.wants_cross_chat_routing("reply to me in dm please", known))
+        # Normal casual DM chat and meta-questions MUST NOT enable cross-chat routing
+        self.assertFalse(llm.wants_cross_chat_routing("wait connecting telegram directly to the outbox?", known, current_chat_id=5018698668))
+        self.assertFalse(llm.wants_cross_chat_routing("heyyy how are you doing today", known, current_chat_id=5018698668))
+        self.assertFalse(llm.wants_cross_chat_routing("why did you send this to the space group though", known, current_chat_id=5018698668))
+        self.assertFalse(llm.wants_cross_chat_routing("don't randomly send to diff groups okie", known, current_chat_id=5018698668))
+
+        # Explicit Owner requests (with any verb or short follow-up) MUST resolve to exact target
+        self.assertEqual(
+            llm.detect_explicit_cross_chat_target("in the space group teach darthstorm about log of numbers", known, current_chat_id=5018698668),
+            (-5203709899, "group", "Group: the space but its on telegram"),
+        )
+        self.assertEqual(
+            llm.detect_explicit_cross_chat_target("to darthstorm space group", known, current_chat_id=5018698668),
+            (-5203709899, "group", "Group: the space but its on telegram"),
+        )
+        self.assertEqual(
+            llm.detect_explicit_cross_chat_target("reply to wen feng in the ai group", known, current_chat_id=5018698668),
+            (-1005957350263, "group", "Group: AI测试聊天区"),
+        )
+        self.assertEqual(
+            llm.detect_explicit_cross_chat_target("reply to me in dm please", known, current_chat_id=-5203709899),
+            (config.OWNER_USER_ID, "dm", "DM"),
+        )
 
         # Group A messages MUST NOT appear in Group B's other-chats background memory
         stream = [

@@ -16,10 +16,10 @@ from core.llm import (
     QuotaExceededError,
     ask_dm_gemini,
     clean_for_history,
+    detect_explicit_cross_chat_target,
     extract_chat_updates,
     parse_routed_messages,
     send_bubbles,
-    wants_cross_chat_routing,
 )
 from core.quota import quota_manager
 from core.roleplay import roleplay_tracker
@@ -142,18 +142,25 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             }
         )
 
-        # Build snapshot + conditional cross-chat routing context
+        # Build snapshot + deterministic cross-chat target detection
         snapshot = build_context_snapshot(data)
         rp_active = roleplay_tracker.update(f"dm_{chat.id}", raw_text)
         rp_hint = roleplay_tracker.mode_hint(rp_active)
         known_groups = load_groups()
-        allow_cross_chat = wants_cross_chat_routing(raw_text, known_groups)
-        routing_ctx = (
-            f"\n[CROSS-CHAT ROUTING ALLOWED - ONLY USE [[SEND:...]] BECAUSE EVAN EXPLICITLY ASKED]\n"
-            f"[KNOWN CHATS]\n{format_known_chats_block()}"
-            if allow_cross_chat
-            else "\n[CROSS-CHAT ROUTING OFF - REPLY ONLY IN THIS PRIVATE DM, DO NOT USE [[SEND:...]] TAGS]"
+        explicit_target = detect_explicit_cross_chat_target(
+            raw_text, known_groups, current_chat_id=chat.id
         )
+        allow_cross_chat = explicit_target is not None
+
+        if explicit_target is not None:
+            t_cid, t_type, t_label = explicit_target
+            routing_ctx = (
+                f"\nEvan explicitly asked you to send a message to {t_label} (id: {t_cid}). "
+                f"Write the message directly for {t_label} starting with [[SEND:group:{t_cid}]] on its own line, "
+                "and optionally add [[SEND:dm]] followed by a short confirmation back to Evan."
+            )
+        else:
+            routing_ctx = ""
 
         try:
             reply = await ask_dm_gemini(
@@ -169,6 +176,15 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
                 known_groups=known_groups,
                 allow_cross_chat=allow_cross_chat,
             )
+            # Fallback: if Evan explicitly named a target group and the model forgot the [[SEND:...]] tag,
+            # automatically deliver Evelyn's reply to that target group and send a quick DM confirmation.
+            if explicit_target is not None and routed and all(r[0] == chat.id for r in routed):
+                t_cid, t_type, t_label = explicit_target
+                combined_body = "\n".join(r[3] for r in routed).strip()
+                routed = [
+                    (t_cid, t_type, t_label, combined_body),
+                    (chat.id, "dm", "DM", f"sent it over to {t_label.removeprefix('Group: ')} for you~"),
+                ]
             for target_chat_id, target_type, target_label, segment_text in routed:
                 try:
                     sent_text = await send_bubbles(context.bot, target_chat_id, segment_text)

@@ -97,6 +97,8 @@ def clean_reply(text: str) -> str:
     # Clean accidental double punctuation from dash replacement
     cleaned = re.sub(r",\s*,+", ", ", cleaned)
     cleaned = re.sub(r"([.!?])\s*,+", r"\1", cleaned)
+    # Strip any accidentally echoed internal bracket tags
+    cleaned = re.sub(r"!?\[\s*(?:CROSS-CHAT|REPLY ONLY|ROLEPLAY MODE|CURRENT CHAT|KNOWN CHATS)[^\]]*\]", "", cleaned, flags=re.IGNORECASE)
     # Collapse horizontal whitespace per line while preserving newlines
     lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in cleaned.splitlines()]
     cleaned = "\n".join(lines)
@@ -132,46 +134,90 @@ def clean_for_history(text: str, max_bubbles: int | None = None) -> str:
 # ==============================================================================
 SEND_DIRECTIVE_PATTERN = re.compile(r"\[\[\s*SEND\s*:\s*([^\]]+?)\s*\]\]", re.IGNORECASE)
 
-CROSS_CHAT_INTENT_PATTERN = re.compile(
-    r"\b("
-    r"(?:send|post|drop|say|tell|reply|talk|message|ping|text|chat|whisper)\b.{0,45}\b(?:in|to|into)\s+(?:the\s+)?(?:\w+\s+){0,2}(?:dm|dms|private|group|groups|chat)\b"
-    r"|(?:in|to|into)\s+(?:the\s+)?(?:dm|dms|private\s+chat)\b"
-    r"|\bdm\s+me\b"
-    r")",
+# Past-tense/complaint/negation questions should stay in current chat (never re-send to a group!)
+CROSS_CHAT_NEGATION_PATTERN = re.compile(
+    r"\b(?:why\s+did\s+you|did\s+you\s+(?:just\s+)?(?:send|post|leak|reply)|don'?t|do\s+not|never|stop)\b",
     re.IGNORECASE,
 )
 
-CROSS_CHAT_ACTION_VERB_PATTERN = re.compile(
-    r"\b(send|tell|say|reply|talk|message|ping|post|drop|text|whisper|go\s+say|go\s+tell)\b",
+CROSS_CHAT_DM_PATTERN = re.compile(
+    r"\b(?:(?:in|to|into)\s+(?:the\s+)?(?:dm|dms|private(?:\s+chat)?)|dm\s+me)\b",
+    re.IGNORECASE,
+)
+
+CROSS_CHAT_GROUP_PHRASE_PATTERN = re.compile(
+    r"(?:\b(?:in|to|into)\s+(?:the\s+)?|\b)([a-z0-9\u4e00-\u9fff]+)\s+group\b",
     re.IGNORECASE,
 )
 
 
-def wants_cross_chat_routing(text: str, known_groups: dict[str, dict[str, Any]]) -> bool:
+def detect_explicit_cross_chat_target(
+    text: str,
+    known_groups: dict[str, dict[str, Any]],
+    *,
+    current_chat_id: int | None = None,
+) -> tuple[int, str, str] | None:
     """
-    Deterministic Python gate: returns True ONLY when the Owner explicitly asks Evelyn
-    to send/reply/talk in another chat (a specific group or DM).
-    Prevents accidental wrong-group sends during normal conversation.
+    Deterministically detects if the Owner explicitly named a target group or DM
+    to send/reply into, returning (chat_id, chat_type, chat_label) or None.
+    - Ignores meta-questions/negations like "why did you send this to the space group".
+    - Catches natural phrasings like:
+        "in the space group teach darthstorm..."
+        "to darthstorm space group"
+        "reply to wen feng in the ai group"
+        "reply in dm"
     """
     if not text or not text.strip():
-        return False
-    if CROSS_CHAT_INTENT_PATTERN.search(text):
-        return True
-    if CROSS_CHAT_ACTION_VERB_PATTERN.search(text):
-        lower = text.lower()
+        return None
+    if CROSS_CHAT_NEGATION_PATTERN.search(text):
+        return None
+
+    lower = text.lower()
+
+    # 1) Explicit DM request (useful when Owner is talking inside a group)
+    if CROSS_CHAT_DM_PATTERN.search(text) and current_chat_id != config.OWNER_USER_ID:
+        return (config.OWNER_USER_ID, "dm", "DM")
+
+    # 2) Direct full group title match (e.g. "AI测试聊天区" or "the space but its on telegram")
+    for info in known_groups.values():
+        cid = int(info.get("chat_id", 0))
+        if cid == current_chat_id:
+            continue
+        if config.ALLOWED_GROUP_IDS and cid not in config.ALLOWED_GROUP_IDS:
+            continue
+        title = (info.get("title") or "").strip()
+        if title and title.lower() in lower:
+            return (cid, "group", f"Group: {title}")
+
+    # 3) "<keyword> group" phrase (e.g., "space group", "ai group", "physics group")
+    for m in CROSS_CHAT_GROUP_PHRASE_PATTERN.finditer(text):
+        kw = m.group(1).strip().lower()
+        if kw in ("the", "a", "this", "that", "my", "our", "another", "diff", "different", "other"):
+            continue
         for info in known_groups.values():
-            title = (info.get("title") or "").strip().lower()
-            if not title:
+            cid = int(info.get("chat_id", 0))
+            if cid == current_chat_id:
                 continue
-            if title in lower:
-                return True
-            # Match distinctive ASCII or CJK words from group title (e.g. "space", "ai")
-            for token in re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", title):
-                if token in ("the", "but", "its", "on", "telegram", "group", "chat"):
-                    continue
-                if re.search(rf"\b{re.escape(token)}\b", lower):
-                    return True
-    return False
+            if config.ALLOWED_GROUP_IDS and cid not in config.ALLOWED_GROUP_IDS:
+                continue
+            title = (info.get("title") or "").strip()
+            title_tokens = set(re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", title.lower()))
+            if kw in title_tokens or kw in title.lower():
+                return (cid, "group", f"Group: {title}")
+
+    return None
+
+
+def wants_cross_chat_routing(
+    text: str,
+    known_groups: dict[str, dict[str, Any]],
+    *,
+    current_chat_id: int | None = None,
+) -> bool:
+    """Returns True ONLY when the Owner explicitly targets another chat."""
+    return detect_explicit_cross_chat_target(
+        text, known_groups, current_chat_id=current_chat_id
+    ) is not None
 
 
 def build_other_chats_memory(

@@ -23,9 +23,9 @@ from core.llm import (
     ask_group_gemini,
     clean_for_history,
     clean_reply,
+    detect_explicit_cross_chat_target,
     parse_routed_messages,
     send_bubbles,
-    wants_cross_chat_routing,
 )
 from core.quota import quota_manager
 from core.roleplay import roleplay_tracker
@@ -314,15 +314,21 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         speaker_name = user_record["display_name"]
         kl_time_str = now.strftime("%A, %I:%M %p")
         known_groups = load_groups()
-        allow_cross_chat = (
-            user.id == config.OWNER_USER_ID
-            and wants_cross_chat_routing(raw_text, known_groups)
+        explicit_target = (
+            detect_explicit_cross_chat_target(raw_text, known_groups, current_chat_id=chat.id)
+            if user.id == config.OWNER_USER_ID
+            else None
         )
-        known_chats_block = (
-            f"\n[CROSS-CHAT ROUTING ALLOWED]\n[KNOWN CHATS]\n{format_known_chats_block()}"
-            if allow_cross_chat
-            else "\n[REPLY ONLY IN THIS GROUP - DO NOT USE [[SEND:...]] TAGS]"
-        )
+        allow_cross_chat = explicit_target is not None
+        if explicit_target is not None:
+            t_cid, t_type, t_label = explicit_target
+            tag = "dm" if t_type == "dm" else f"group:{t_cid}"
+            known_chats_block = (
+                f"\nEvan explicitly asked you to send this reply to {t_label}. "
+                f"Start with [[SEND:{tag}]] on its own line."
+            )
+        else:
+            known_chats_block = ""
 
         bot_wrap_hint = ""
         if user.is_bot:
@@ -379,6 +385,9 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
             known_groups=known_groups,
             allow_cross_chat=allow_cross_chat,
         )
+        if explicit_target is not None and routed and all(r[0] == chat.id for r in routed):
+            t_cid, t_type, t_label = explicit_target
+            routed = [(t_cid, t_type, t_label, "\n".join(r[3] for r in routed).strip())]
         if not routed:
             return
 
