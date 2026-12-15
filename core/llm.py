@@ -208,6 +208,19 @@ def detect_explicit_cross_chat_target(
     return None
 
 
+CROSS_CHAT_FOLLOWUP_SEND_PATTERN = re.compile(
+    r"\b(?:(?:re)?send|post|drop|say|tell)\s+(?:it|that|this)(?:\s+again)?\b",
+    re.IGNORECASE,
+)
+
+
+def is_cross_chat_followup_send(text: str) -> bool:
+    """Matches short follow-ups like 'send it', 'send it again', 'post that again'."""
+    if not text or CROSS_CHAT_NEGATION_PATTERN.search(text):
+        return False
+    return bool(CROSS_CHAT_FOLLOWUP_SEND_PATTERN.search(text))
+
+
 def wants_cross_chat_routing(
     text: str,
     known_groups: dict[str, dict[str, Any]],

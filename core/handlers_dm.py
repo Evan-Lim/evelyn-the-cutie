@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime
 import logging
 import re
+import time
 
 from telegram import Update
 from telegram.ext import ContextTypes
@@ -18,6 +19,7 @@ from core.llm import (
     clean_for_history,
     detect_explicit_cross_chat_target,
     extract_chat_updates,
+    is_cross_chat_followup_send,
     parse_routed_messages,
     send_bubbles,
 )
@@ -51,6 +53,11 @@ from core.supabase_client import (
 )
 
 logger = logging.getLogger("evelyn.dm")
+
+# Remembers the last explicitly requested cross-chat target for 3 minutes so short
+# follow-ups like "send it again" route to that same group cleanly.
+_LAST_DM_TARGET: dict[str, object] = {"target": None, "mono": 0.0}
+_LAST_DM_TARGET_TTL_SECONDS = 180.0
 
 
 def is_owner_private_dm(update: Update) -> bool:
@@ -147,9 +154,21 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         rp_active = roleplay_tracker.update(f"dm_{chat.id}", raw_text)
         rp_hint = roleplay_tracker.mode_hint(rp_active)
         known_groups = load_groups()
+        now_mono = time.monotonic()
         explicit_target = detect_explicit_cross_chat_target(
             raw_text, known_groups, current_chat_id=chat.id
         )
+        if explicit_target is not None:
+            _LAST_DM_TARGET["target"] = explicit_target
+            _LAST_DM_TARGET["mono"] = now_mono
+        elif (
+            is_cross_chat_followup_send(raw_text)
+            and _LAST_DM_TARGET["target"] is not None
+            and (now_mono - float(_LAST_DM_TARGET["mono"])) <= _LAST_DM_TARGET_TTL_SECONDS
+        ):
+            explicit_target = _LAST_DM_TARGET["target"]  # type: ignore[assignment]
+            _LAST_DM_TARGET["mono"] = now_mono
+
         allow_cross_chat = explicit_target is not None
 
         if explicit_target is not None:

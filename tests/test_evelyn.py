@@ -163,6 +163,9 @@ class TestCrossChatRoutingAndBubbles(unittest.TestCase):
             llm.detect_explicit_cross_chat_target("reply to me in dm please", known, current_chat_id=-5203709899),
             (config.OWNER_USER_ID, "dm", "DM"),
         )
+        self.assertTrue(llm.is_cross_chat_followup_send("haven't, send it again"))
+        self.assertTrue(llm.is_cross_chat_followup_send("send it"))
+        self.assertFalse(llm.is_cross_chat_followup_send("don't send it"))
 
         # Group A messages MUST NOT appear in Group B's other-chats background memory
         stream = [
