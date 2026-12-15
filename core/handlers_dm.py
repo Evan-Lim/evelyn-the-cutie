@@ -11,6 +11,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 from core import config
+from core.bridge import get_peer_bridge_config, notify_peer_bot, set_peer_bridge_override
 from core.llm import (
     QuotaExceededError,
     ask_dm_gemini,
@@ -187,6 +188,14 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
                             "reply_to": None,
                         }
                     )
+                    if target_type == "group":
+                        await notify_peer_bot(
+                            chat_id=target_chat_id,
+                            chat_title=target_label.removeprefix("Group: "),
+                            sender_id=bot_id or 0,
+                            sender_username=bot_username,
+                            text=sent_text,
+                        )
         except QuotaExceededError:
             await message.reply_text(
                 "we hit today's daily Gemini cap already, it resets at midnight Pacific time"
@@ -229,6 +238,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "/clear - Clear all custom check-in times\n"
             "/alias <@user or id> <name> [| note] - Save a nickname or quick note for someone from a group\n"
             "/groups - List known group chats Evelyn can message\n"
+            "/bridge [url] [secret] - View or update the peer bot bridge tunnel URL\n"
             "/quota - Check today's Gemini API usage and remaining quota\n"
             "/reset - Reset shared conversation memory for a fresh start\n"
             "/groupinfo - Run inside a group chat to see its chat id\n\n"
@@ -466,6 +476,36 @@ async def groups_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         lines.append(f"- {info.get('title', 'Unnamed')} (id: {info.get('chat_id', gid)})")
     lines.append("\nYou can ask me in DM to send a message to any of these groups by name.")
     await update.message.reply_text("\n".join(lines))
+
+
+async def bridge_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner DM command: /bridge [new_url] [new_secret] to update peer tunnel live."""
+    if await _reject_if_not_owner_dm(update):
+        return
+    raw = (update.message.text or "").partition(" ")[2].strip()
+    if not raw:
+        cfg = get_peer_bridge_config()
+        await update.message.reply_text(
+            "Peer Bot Bridge Status:\n"
+            f"Outbox URL: {cfg.get('outbox_url') or '(not set)'}\n"
+            f"Webhook URL: {cfg.get('webhook_url') or '(not set)'}\n"
+            f"Group Chat ID: {cfg.get('chat_id') or '(any known group)'}\n\n"
+            "To update when Wen Feng restarts his tunnel:\n"
+            "/bridge https://new-tunnel.trycloudflare.com"
+        )
+        return
+
+    parts = raw.split()
+    new_url = parts[0]
+    new_secret = parts[1] if len(parts) >= 2 else None
+    if not (new_url.startswith("http://") or new_url.startswith("https://")):
+        await update.message.reply_text("Please send a valid http:// or https:// URL.")
+        return
+
+    updated = set_peer_bridge_override(new_url, secret=new_secret)
+    await update.message.reply_text(
+        f"Updated peer bridge live!\nOutbox: {updated['outbox_url']}\nMessage: {updated['webhook_url']}"
+    )
 
 
 async def reset_dm_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

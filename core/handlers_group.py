@@ -404,14 +404,13 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 continue
             if target_chat_id == chat.id:
                 sent_any_in_current_group = True
-                if config.PEER_BOT_WEBHOOK_URL:
-                    await notify_peer_bot(
-                        chat_id=chat.id,
-                        chat_title=group_title,
-                        sender_id=bot_id or 0,
-                        sender_username=bot_username,
-                        text=sent_text,
-                    )
+                await notify_peer_bot(
+                    chat_id=chat.id,
+                    chat_title=group_title,
+                    sender_id=bot_id or 0,
+                    sender_username=bot_username,
+                    text=sent_text,
+                )
 
             evelyn_now = datetime.now(config.TIMEZONE)
             append_shared_message(
@@ -631,14 +630,13 @@ async def handle_bridged_bot_message(
         hourly_ts.append(now_done)
         runtime["consecutive_followups"] = 0
 
-        if config.PEER_BOT_WEBHOOK_URL:
-            await notify_peer_bot(
-                chat_id=chat_id,
-                chat_title=group_title,
-                sender_id=bot_id or 0,
-                sender_username=bot_username,
-                text=sent_text,
-            )
+        await notify_peer_bot(
+            chat_id=chat_id,
+            chat_title=group_title,
+            sender_id=bot_id or 0,
+            sender_username=bot_username,
+            text=sent_text,
+        )
         return True
 
 

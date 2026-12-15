@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
@@ -89,14 +90,19 @@ BRIDGE_ENABLED: bool = _parse_bool(os.getenv("BRIDGE_ENABLED", "false"), default
 BRIDGE_HOST: str = os.getenv("BRIDGE_HOST", "0.0.0.0").strip() or "0.0.0.0"
 BRIDGE_PORT: int = int(os.getenv("BRIDGE_PORT", "8765"))
 BRIDGE_SECRET: str = os.getenv("BRIDGE_SECRET", "").strip()
+PEER_BOT_OUTBOX_URL: str = os.getenv("PEER_BOT_OUTBOX_URL", "").strip()
 PEER_BOT_WEBHOOK_URL: str = os.getenv("PEER_BOT_WEBHOOK_URL", "").strip()
 PEER_BOT_WEBHOOK_SECRET: str = os.getenv("PEER_BOT_WEBHOOK_SECRET", "").strip() or BRIDGE_SECRET
+PEER_BOT_POLL_INTERVAL_SECONDS: float = float(os.getenv("PEER_BOT_POLL_INTERVAL_SECONDS", "5.0"))
+_raw_peer_chat = os.getenv("PEER_BOT_CHAT_ID", "").strip()
+PEER_BOT_CHAT_ID: int | None = int(_raw_peer_chat) if re.fullmatch(r"-?\d+", _raw_peer_chat) else None
 
 # Storage Paths
 DATA_DIR: Path = BASE_DIR / "data"
 CHATS_DIR: Path = DATA_DIR / "chats"
 SHARED_STREAM_FILE: Path = CHATS_DIR / "shared_stream.json"
 GROUPS_FILE: Path = DATA_DIR / "groups.json"
+BRIDGE_OVERRIDE_FILE: Path = DATA_DIR / "bridge_override.json"
 USERS_FILE: Path = DATA_DIR / "users.json"
 TASKS_FILE: Path = DATA_DIR / "daily_tasks.json"
 REMINDERS_FILE: Path = DATA_DIR / "reminders.json"

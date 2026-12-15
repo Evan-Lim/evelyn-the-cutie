@@ -12,10 +12,16 @@ from telegram import (
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
 from core import config
-from core.bridge import start_bridge_server, stop_bridge_server
+from core.bridge import (
+    start_bridge_server,
+    start_peer_outbox_poller,
+    stop_bridge_server,
+    stop_peer_outbox_poller,
+)
 from core.handlers_dm import (
     add_task_command,
     alias_command,
+    bridge_command,
     clear_reminders_command,
     clear_tasks_command,
     done_task_command,
@@ -67,6 +73,7 @@ async def post_init(app: Application) -> None:
             BotCommand("clear", "Clear all custom check-in times"),
             BotCommand("alias", "Save a nickname or note for a group member"),
             BotCommand("groups", "List known group chats Evelyn can message"),
+            BotCommand("bridge", "View or update peer bot bridge URL"),
             BotCommand("quota", "Check today's Gemini API usage"),
             BotCommand("reset", "Reset shared conversation memory for a fresh start"),
         ],
@@ -86,10 +93,12 @@ async def post_init(app: Application) -> None:
         await handle_bridged_bot_message(app.bot, app.bot_data, payload)
 
     app.bot_data["bridge_runner"] = await start_bridge_server(_on_bridged_message)
+    app.bot_data["bridge_poller"] = start_peer_outbox_poller(_on_bridged_message)
 
 
 async def post_shutdown(app: Application) -> None:
-    """Cleanly stops the optional bot-to-bot HTTP bridge server."""
+    """Cleanly stops the optional bot-to-bot HTTP bridge server and peer outbox poller."""
+    await stop_peer_outbox_poller(app.bot_data.get("bridge_poller"))
     await stop_bridge_server(app.bot_data.get("bridge_runner"))
 
 
@@ -124,6 +133,7 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("clear", clear_reminders_command))
     app.add_handler(CommandHandler("alias", alias_command))
     app.add_handler(CommandHandler("groups", groups_command))
+    app.add_handler(CommandHandler("bridge", bridge_command))
     app.add_handler(CommandHandler("quota", quota_command))
     app.add_handler(CommandHandler("reset", reset_dm_command))
 

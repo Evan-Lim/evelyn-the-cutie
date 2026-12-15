@@ -546,6 +546,48 @@ class TestBotBridgeWebhook(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(received[0]["sender_name"], "大肥鱼")
                     self.assertEqual(received[0]["chat_id"], -1005957350263)
 
+    async def test_outbox_parser_coalescing_override_and_chat_isolation(self) -> None:
+        raw_outbox = {
+            "ok": True,
+            "service": "dafiyu-bridge",
+            "chat_id": -1005957350263,
+            "sender_name": "大肥鱼",
+            "sender_username": "bigfish121_bot",
+            "messages": [
+                "哼，Matthias 就是个坏叔叔！",
+                {"text": "而 Evan 是美丽姐姐！", "message_id": 777},
+            ],
+        }
+        parsed = bridge.parse_outbox_response(raw_outbox)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["chat_id"], -1005957350263)
+        self.assertEqual(parsed[0]["sender_name"], "大肥鱼")
+        self.assertEqual(parsed[0]["message_id"], 777)
+        self.assertIn("Matthias", parsed[0]["text"])
+        self.assertIn("Evan", parsed[0]["text"])
+
+        # Live URL override & strict chat_id isolation
+        with tempfile.TemporaryDirectory() as tmp:
+            override_file = Path(tmp) / "bridge_override.json"
+            with patch.object(config, "BRIDGE_OVERRIDE_FILE", override_file):
+                updated = bridge.set_peer_bridge_override(
+                    "https://example-new.trycloudflare.com/bridge/outbox",
+                    secret="abc123",
+                    chat_id=-1005957350263,
+                )
+                self.assertEqual(updated["outbox_url"], "https://example-new.trycloudflare.com/bridge/outbox")
+                self.assertEqual(updated["webhook_url"], "https://example-new.trycloudflare.com/bridge/message")
+
+                # Different group MUST NOT relay to peer bot
+                relayed = await bridge.notify_peer_bot(
+                    chat_id=-5203709899,
+                    chat_title="the space",
+                    sender_id=111,
+                    sender_username="evelyn_bot",
+                    text="private group chat",
+                )
+                self.assertFalse(relayed)
+
 
 class TestLegacyMigration(unittest.TestCase):
     def test_migrates_legacy_files_without_overwriting(self) -> None:
