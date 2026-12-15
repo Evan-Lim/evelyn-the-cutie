@@ -391,9 +391,7 @@ class TestPrivacyFirewallAndGroupTriggers(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((trig, chime), ("name", False))
 
-        # Organic chime-in triggers when cooldown met, >=4 words, and rng roll < chance
-        fixed_rng = random.Random()
-        fixed_rng.random = lambda: 0.01  # below 0.08
+        # Active human participation triggers on normal human message (respecting cooldown)
         trig, chime = handlers_group.decide_group_trigger(
             text="this rain in KL is actually insane today",
             sender_id=999,
@@ -402,122 +400,38 @@ class TestPrivacyFirewallAndGroupTriggers(unittest.IsolatedAsyncioTestCase):
             reply_to_user_id=None,
             runtime=rt,
             now_mono=2000.0,
-            rng=fixed_rng,
             can_chime_quota=True,
         )
         self.assertEqual((trig, chime), ("chime_in", True))
 
-        # Organic chime-in blocked when message too short (<4 words)
+        # Blocked during short cooldown right after a previous reply
+        rt_recent = {"last_reply_mono": 1998.0, "last_target_user_id": 888, "consecutive_followups": 0}
         trig, chime = handlers_group.decide_group_trigger(
             text="haha nice",
             sender_id=999,
             bot_id=111,
             bot_username="evelyn_bot",
             reply_to_user_id=None,
-            runtime=rt,
+            runtime=rt_recent,
             now_mono=2000.0,
-            rng=fixed_rng,
             can_chime_quota=True,
         )
         self.assertEqual((trig, chime), (None, False))
 
-    def test_bot_to_bot_banter_allowed_with_silent_anti_runaway_caps(self) -> None:
+    def test_bots_are_ignored_even_when_mentioning_evelyn(self) -> None:
         rt = handlers_group._get_group_runtime(-100777)
-
-        # Unmentioned message from another bot never triggers chime-in or followup
-        fixed_rng = random.Random()
-        fixed_rng.random = lambda: 0.0
         trig, chime = handlers_group.decide_group_trigger(
-            text="hello everyone this is another bot talking casually",
+            text="hey @evelyn_bot evelyn talk to me",
             sender_id=222,
             sender_is_bot=True,
             bot_id=111,
             bot_username="evelyn_bot",
-            reply_to_user_id=None,
+            reply_to_user_id=111,
             runtime=rt,
             now_mono=1000.0,
-            rng=fixed_rng,
             can_chime_quota=True,
         )
         self.assertEqual((trig, chime), (None, False))
-
-        # Direct mention/name from another bot triggers turn 1
-        trig, _ = handlers_group.decide_group_trigger(
-            text="hey evelyn nice to meet you",
-            sender_id=222,
-            sender_is_bot=True,
-            bot_id=111,
-            bot_username="evelyn_bot",
-            reply_to_user_id=None,
-            runtime=rt,
-            now_mono=1000.0,
-        )
-        self.assertEqual(trig, "name")
-
-        # Simulate reply 1 recorded at t=1000
-        rt["last_reply_mono"] = 1000.0
-        rt["last_bot_reply_mono"] = 1000.0
-        rt["consecutive_bot_replies"] = 1
-        rt["bot_reply_timestamps"].append(1000.0)
-
-        # Too fast (<30s cooldown) -> silently blocked
-        trig, _ = handlers_group.decide_group_trigger(
-            text="evelyn reply faster!",
-            sender_id=222,
-            sender_is_bot=True,
-            bot_id=111,
-            bot_username="evelyn_bot",
-            reply_to_user_id=None,
-            runtime=rt,
-            now_mono=1010.0,
-        )
-        self.assertIsNone(trig)
-
-        # After 30s cooldown -> turn 2 allowed
-        trig, _ = handlers_group.decide_group_trigger(
-            text="hey evelyn what do you think",
-            sender_id=222,
-            sender_is_bot=True,
-            bot_id=111,
-            bot_username="evelyn_bot",
-            reply_to_user_id=None,
-            runtime=rt,
-            now_mono=1040.0,
-        )
-        self.assertEqual(trig, "name")
-
-        # After 2 consecutive bot replies -> turn 3 silently blocked (anti-runaway!)
-        rt["last_reply_mono"] = 1040.0
-        rt["last_bot_reply_mono"] = 1040.0
-        rt["consecutive_bot_replies"] = 2
-        rt["bot_reply_timestamps"].append(1040.0)
-        trig, _ = handlers_group.decide_group_trigger(
-            text="evelyn keep talking forever!",
-            sender_id=222,
-            sender_is_bot=True,
-            bot_id=111,
-            bot_username="evelyn_bot",
-            reply_to_user_id=None,
-            runtime=rt,
-            now_mono=1200.0,
-        )
-        self.assertIsNone(trig)
-
-        # Once a human resets consecutive_bot_replies, hourly cap still enforces max 6/hr
-        rt["consecutive_bot_replies"] = 0
-        for t in (1300.0, 1400.0, 1500.0, 1600.0):
-            rt["bot_reply_timestamps"].append(t)
-        trig, _ = handlers_group.decide_group_trigger(
-            text="hey evelyn again",
-            sender_id=222,
-            sender_is_bot=True,
-            bot_id=111,
-            bot_username="evelyn_bot",
-            reply_to_user_id=None,
-            runtime=rt,
-            now_mono=1700.0,
-        )
-        self.assertIsNone(trig)
 
 
 class TestLegacyMigration(unittest.TestCase):

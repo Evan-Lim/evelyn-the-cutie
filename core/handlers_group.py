@@ -6,7 +6,6 @@ This module MUST NEVER import supabase_client, DM history, daily tasks, or remin
 
 from __future__ import annotations
 
-from collections import deque
 from datetime import datetime
 import logging
 import random
@@ -52,20 +51,9 @@ def _get_group_runtime(chat_id: int) -> dict[str, Any]:
             "last_reply_mono": 0.0,
             "last_target_user_id": None,
             "consecutive_followups": 0,
-            "consecutive_bot_replies": 0,
-            "last_bot_reply_mono": 0.0,
-            "bot_reply_timestamps": deque(),
         }
         _GROUP_RUNTIME[chat_id] = rt
     return rt
-
-
-def _prune_hourly_bot_replies(runtime: dict[str, Any], now_mono: float) -> deque:
-    ts_deque = runtime.setdefault("bot_reply_timestamps", deque())
-    cutoff = now_mono - 3600.0
-    while ts_deque and ts_deque[0] <= cutoff:
-        ts_deque.popleft()
-    return ts_deque
 
 
 def reset_group_runtime() -> None:
@@ -139,6 +127,10 @@ def decide_group_trigger(
       - ("chime_in", True)
       - (None, False) -> buffer silently, 0 API calls
     """
+    # Never respond to other bots
+    if sender_is_bot:
+        return None, False
+
     elapsed_since_reply = now_mono - float(runtime.get("last_reply_mono", 0.0))
 
     # 1) Direct @mention
@@ -149,26 +141,6 @@ def decide_group_trigger(
     is_reply_to_bot = bool(bot_id is not None and reply_to_user_id == bot_id)
     # 3) Addressed by name ("Evelyn" / "Evie")
     is_name_call = bool(NAME_TRIGGER_PATTERN.search(text))
-
-    # Strict silent anti-runaway guardrails when another bot is speaking
-    if sender_is_bot:
-        if not (is_mention or is_reply_to_bot or is_name_call):
-            return None, False
-        if int(runtime.get("consecutive_bot_replies", 0)) >= config.GROUP_MAX_BOT_EXCHANGE_TURNS:
-            return None, False
-        elapsed_since_bot = now_mono - float(runtime.get("last_bot_reply_mono", 0.0))
-        if runtime.get("last_bot_reply_mono", 0.0) > 0.0 and elapsed_since_bot < config.GROUP_BOT_REPLY_COOLDOWN_SECONDS:
-            return None, False
-        hourly_ts = _prune_hourly_bot_replies(runtime, now_mono)
-        if len(hourly_ts) >= config.GROUP_BOT_MAX_REPLIES_PER_HOUR:
-            return None, False
-        if elapsed_since_reply < config.GROUP_REPLY_COOLDOWN_SECONDS:
-            return None, False
-        if is_mention:
-            return "mention", False
-        if is_reply_to_bot:
-            return "reply_to_bot", False
-        return "name", False
 
     if is_mention or is_reply_to_bot or is_name_call:
         if elapsed_since_reply < config.GROUP_REPLY_COOLDOWN_SECONDS:
@@ -189,15 +161,15 @@ def decide_group_trigger(
     ):
         return "followup", False
 
-    # 5) Optional organic unprompted chime-in
+    # 5) Active human group participation (responds naturally whenever humans talk, with short cooldown)
     if config.GROUP_CHIME_IN_ENABLED and can_chime_quota:
-        min_cooldown_sec = config.GROUP_CHIME_IN_COOLDOWN_MINUTES * 60.0
         has_enough_cooldown = (
-            runtime.get("last_reply_mono", 0.0) == 0.0 or elapsed_since_reply >= min_cooldown_sec
+            runtime.get("last_reply_mono", 0.0) == 0.0
+            or elapsed_since_reply >= config.GROUP_HUMAN_REPLY_COOLDOWN_SECONDS
         )
         word_count = len(text.split())
         if has_enough_cooldown and word_count >= config.GROUP_CHIME_IN_MIN_WORDS:
-            roll = (rng.random() if rng is not None else random.random())
+            roll = rng.random() if rng is not None else random.random()
             if roll < config.GROUP_CHIME_IN_CHANCE:
                 return "chime_in", True
 
@@ -213,14 +185,14 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     if chat.type not in ("group", "supergroup"):
         return
-    bot_id: int | None = context.bot_data.get("bot_id")
-    bot_username: str = context.bot_data.get("bot_username") or ""
-
-    # Never reply to our own messages (hard self-loop guard)
-    if bot_id is not None and user.id == bot_id:
+    # Ignore bots completely (never respond to bots)
+    if user.is_bot:
         return
     if config.ALLOWED_GROUP_IDS and chat.id not in config.ALLOWED_GROUP_IDS:
         return
+
+    bot_id: int | None = context.bot_data.get("bot_id")
+    bot_username: str = context.bot_data.get("bot_username") or ""
 
     raw_text = (message.text or message.caption or "").strip()
     is_non_text = False
@@ -242,14 +214,9 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
             user.id,
             first_name=user.first_name or "",
             username=user.username or "",
-            is_bot=bool(user.is_bot),
             now=now,
         )
-
-        # Any human message in the group resets consecutive bot-to-bot exchange counter
         runtime = _get_group_runtime(chat.id)
-        if not user.is_bot:
-            runtime["consecutive_bot_replies"] = 0
 
         reply_to_info = _extract_reply_context(message, bot_id)
         entry = {
@@ -318,21 +285,14 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         if is_chime_in:
             trigger_note = (
                 f"[CURRENT CHAT: {chat_label} | KL time: {kl_time_str}]\n{rp_hint}{known_chats_block}\n"
-                "[OPTIONAL UNPROMPTED CHIME-IN]: You were not directly mentioned, so only jump in if you "
-                "have something genuinely natural, witty, or fun to say in 1 to 2 short texts. "
-                "If there is nothing natural to add, output strictly: SKIP"
+                f"[Latest human message is from {speaker_name}. Join the conversation naturally like a real friend "
+                "hanging out in the group (1 to 2 short snappy texts). Only output strictly SKIP if the message "
+                "is a dead-end with nothing natural to add.]"
             )
         else:
-            bot_wrap_hint = ""
-            if user.is_bot:
-                next_turn = int(runtime.get("consecutive_bot_replies", 0)) + 1
-                if next_turn >= config.GROUP_MAX_BOT_EXCHANGE_TURNS:
-                    bot_wrap_hint = (
-                        "\n[Keep this reply short and naturally conclusive without asking a question back.]"
-                    )
             trigger_note = (
                 f"[CURRENT CHAT: {chat_label} | KL time: {kl_time_str}]\n{rp_hint}{known_chats_block}\n"
-                f"[Trigger: {trigger}. Latest message is from {speaker_name}.]{bot_wrap_hint}"
+                f"[Trigger: {trigger}. Latest message is from {speaker_name}.]"
             )
 
         try:
@@ -423,16 +383,9 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
         # Update ephemeral trigger state when Evelyn replied in this group
         if sent_any_in_current_group:
-            now_done = time.monotonic()
-            runtime["last_reply_mono"] = now_done
+            runtime["last_reply_mono"] = time.monotonic()
             runtime["last_target_user_id"] = user.id
-            if user.is_bot:
-                runtime["consecutive_bot_replies"] = int(runtime.get("consecutive_bot_replies", 0)) + 1
-                runtime["last_bot_reply_mono"] = now_done
-                hourly_ts = _prune_hourly_bot_replies(runtime, now_done)
-                hourly_ts.append(now_done)
-                runtime["consecutive_followups"] = 0
-            elif trigger == "followup":
+            if trigger == "followup":
                 runtime["consecutive_followups"] = runtime.get("consecutive_followups", 0) + 1
             else:
                 runtime["consecutive_followups"] = 0
