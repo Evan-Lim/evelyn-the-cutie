@@ -58,7 +58,9 @@ class TestPronounsAndPersonaPrompts(unittest.TestCase):
         self.assertIn("she/her", prompts.GROUP_SYSTEM_PROMPT)
 
     def test_english_only_roleplay_and_kind_girlfriend_rules_present(self) -> None:
-        self.assertIn("strictly in natural English", prompts.CORE_HUMAN_RULES)
+        self.assertIn("Default to natural English", prompts.CORE_HUMAN_RULES)
+        self.assertIn("speak in Chinese", prompts.CORE_HUMAN_RULES)
+        self.assertIn("speak in Chinese", prompts.GROUP_SYSTEM_PROMPT)
         self.assertIn("Never act lazy", prompts.CORE_HUMAN_RULES)
         self.assertIn("never scold", prompts.CORE_HUMAN_RULES)
         self.assertIn("science stuff", prompts.CORE_HUMAN_RULES)

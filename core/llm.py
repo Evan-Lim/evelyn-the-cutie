@@ -87,8 +87,8 @@ def clean_reply(text: str) -> str:
     cleaned = EMOJI_PATTERN.sub("", text)
     # Replace em-dash and en-dash cleanly with comma
     cleaned = re.sub(r"[ \t]*[\u2014\u2013][ \t]*", ", ", cleaned)
-    # Replace semicolons with commas
-    cleaned = cleaned.replace(";", ",")
+    # Replace semicolons (ASCII and full-width) cleanly
+    cleaned = cleaned.replace(";", ",").replace("\uff1b", "，")
     # Strip markdown bold/italic wrappers and heading markers while keeping plain line breaks
     cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
     cleaned = re.sub(r"__(.+?)__", r"\1", cleaned)
