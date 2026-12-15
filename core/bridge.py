@@ -150,10 +150,19 @@ def parse_outbox_response(data: Any) -> list[dict[str, Any]]:
             raw_sid = default_sender_id
             raw_mid = None
         elif isinstance(item, dict):
-            text = str(item.get("text") or "").strip()
+            raw_text = (
+                item.get("text")
+                or item.get("message")
+                or item.get("content")
+                or item.get("body")
+                or item.get("line")
+                or item.get("msg")
+                or ""
+            )
+            text = str(raw_text).strip()
             raw_cid = item.get("chat_id", default_chat_id)
             chat_title = str(item.get("chat_title") or default_chat_title).strip()
-            sender_name = str(item.get("sender_name") or default_sender).strip()
+            sender_name = str(item.get("sender_name") or item.get("sender") or default_sender).strip()
             sender_username = str(item.get("sender_username") or default_username).lstrip("@").strip()
             raw_sid = item.get("sender_id", default_sender_id)
             raw_mid = item.get("message_id")
@@ -335,10 +344,28 @@ async def _peer_outbox_poll_loop(on_inbound_message: InboundCallback) -> None:
                     resp = await http.get(outbox_url, headers=headers)
                     if resp.status_code == 200:
                         data = resp.json()
+                        raw_msgs = data.get("messages") if isinstance(data, dict) else None
+                        if isinstance(raw_msgs, list) and raw_msgs:
+                            logger.info(
+                                "Peer outbox received %d raw item(s): %s",
+                                len(raw_msgs),
+                                str(raw_msgs)[:400],
+                            )
                         payloads = parse_outbox_response(data)
                         for payload in payloads:
                             if is_allowed_bridge_chat(payload["chat_id"]):
+                                logger.info(
+                                    "Dispatching bridged bot msg: chat=%s sender=%s text=%r",
+                                    payload["chat_id"],
+                                    payload["sender_name"],
+                                    payload["text"][:120],
+                                )
                                 asyncio.create_task(_safe_dispatch(on_inbound_message, payload))
+                            else:
+                                logger.warning(
+                                    "Dropped bridged bot msg for unknown/disallowed chat_id=%s",
+                                    payload["chat_id"],
+                                )
                     else:
                         now_mono = time.monotonic()
                         if now_mono - last_error_log_mono >= 300.0:
@@ -418,8 +445,13 @@ async def notify_peer_bot(
         async with httpx.AsyncClient(timeout=6.0) as http:
             resp = await http.post(url, headers=headers, json=payload)
             if resp.status_code >= 400:
-                logger.warning("Peer bot webhook returned HTTP %s", resp.status_code)
+                logger.warning(
+                    "Peer bot webhook returned HTTP %s: %s",
+                    resp.status_code,
+                    resp.text[:200],
+                )
                 return False
+            logger.info("Relayed Evelyn msg to peer bot -> HTTP %s", resp.status_code)
             return True
     except Exception as exc:
         logger.warning("Peer bot webhook POST failed: %s", exc)

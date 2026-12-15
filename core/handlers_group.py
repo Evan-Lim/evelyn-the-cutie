@@ -166,8 +166,6 @@ def decide_group_trigger(
         hourly_ts = _prune_hourly_bot_replies(runtime, now_mono)
         if len(hourly_ts) >= config.GROUP_BOT_MAX_REPLIES_PER_HOUR:
             return None, False
-        if elapsed_since_reply < config.GROUP_REPLY_COOLDOWN_SECONDS:
-            return None, False
         if is_mention:
             return "mention", False
         if is_reply_to_bot:
@@ -522,6 +520,13 @@ async def handle_bridged_bot_message(
             runtime=runtime,
             now_mono=now_mono,
             can_chime_quota=quota_manager.can_use_daily("group_chime"),
+        )
+        logger.info(
+            "Bridged bot msg from %s in chat %s -> trigger=%s (bot_turns=%d)",
+            user_record["display_name"],
+            chat_id,
+            trigger,
+            int(runtime.get("consecutive_bot_replies", 0)),
         )
         if not trigger:
             return False
