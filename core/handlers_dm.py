@@ -19,6 +19,7 @@ from core.llm import (
     extract_chat_updates,
     parse_routed_messages,
     send_bubbles,
+    wants_cross_chat_routing,
 )
 from core.quota import quota_manager
 from core.roleplay import roleplay_tracker
@@ -141,24 +142,32 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             }
         )
 
-        # Build snapshot + known chats list as quiet background context
+        # Build snapshot + conditional cross-chat routing context
         snapshot = build_context_snapshot(data)
         rp_active = roleplay_tracker.update(f"dm_{chat.id}", raw_text)
         rp_hint = roleplay_tracker.mode_hint(rp_active)
-        known_chats = format_known_chats_block()
+        known_groups = load_groups()
+        allow_cross_chat = wants_cross_chat_routing(raw_text, known_groups)
+        routing_ctx = (
+            f"\n[CROSS-CHAT ROUTING ALLOWED - ONLY USE [[SEND:...]] BECAUSE EVAN EXPLICITLY ASKED]\n"
+            f"[KNOWN CHATS]\n{format_known_chats_block()}"
+            if allow_cross_chat
+            else "\n[CROSS-CHAT ROUTING OFF - REPLY ONLY IN THIS PRIVATE DM, DO NOT USE [[SEND:...]] TAGS]"
+        )
 
         try:
             reply = await ask_dm_gemini(
                 messages=shared_messages,
-                background_context=f"{rp_hint}\n[KNOWN CHATS]\n{known_chats}\n{snapshot}",
+                current_chat_id=chat.id,
+                background_context=f"{rp_hint}{routing_ctx}\n{snapshot}",
             )
             routed = parse_routed_messages(
                 reply,
                 default_chat_id=chat.id,
                 default_chat_type="dm",
                 default_chat_label="DM",
-                known_groups=load_groups(),
-                allow_cross_chat=True,
+                known_groups=known_groups,
+                allow_cross_chat=allow_cross_chat,
             )
             for target_chat_id, target_type, target_label, segment_text in routed:
                 try:

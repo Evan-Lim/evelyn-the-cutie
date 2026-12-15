@@ -132,6 +132,83 @@ def clean_for_history(text: str, max_bubbles: int | None = None) -> str:
 # ==============================================================================
 SEND_DIRECTIVE_PATTERN = re.compile(r"\[\[\s*SEND\s*:\s*([^\]]+?)\s*\]\]", re.IGNORECASE)
 
+CROSS_CHAT_INTENT_PATTERN = re.compile(
+    r"\b("
+    r"(?:send|post|drop|say|tell|reply|talk|message|ping|text|chat|whisper)\b.{0,45}\b(?:in|to|into)\s+(?:the\s+)?(?:\w+\s+){0,2}(?:dm|dms|private|group|groups|chat)\b"
+    r"|(?:in|to|into)\s+(?:the\s+)?(?:dm|dms|private\s+chat)\b"
+    r"|\bdm\s+me\b"
+    r")",
+    re.IGNORECASE,
+)
+
+CROSS_CHAT_ACTION_VERB_PATTERN = re.compile(
+    r"\b(send|tell|say|reply|talk|message|ping|post|drop|text|whisper|go\s+say|go\s+tell)\b",
+    re.IGNORECASE,
+)
+
+
+def wants_cross_chat_routing(text: str, known_groups: dict[str, dict[str, Any]]) -> bool:
+    """
+    Deterministic Python gate: returns True ONLY when the Owner explicitly asks Evelyn
+    to send/reply/talk in another chat (a specific group or DM).
+    Prevents accidental wrong-group sends during normal conversation.
+    """
+    if not text or not text.strip():
+        return False
+    if CROSS_CHAT_INTENT_PATTERN.search(text):
+        return True
+    if CROSS_CHAT_ACTION_VERB_PATTERN.search(text):
+        lower = text.lower()
+        for info in known_groups.values():
+            title = (info.get("title") or "").strip().lower()
+            if not title:
+                continue
+            if title in lower:
+                return True
+            # Match distinctive ASCII or CJK words from group title (e.g. "space", "ai")
+            for token in re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", title):
+                if token in ("the", "but", "its", "on", "telegram", "group", "chat"):
+                    continue
+                if re.search(rf"\b{re.escape(token)}\b", lower):
+                    return True
+    return False
+
+
+def build_other_chats_memory(
+    messages: list[dict[str, Any]],
+    *,
+    current_chat_id: int,
+    current_chat_type: str,
+    max_lines: int = 8,
+) -> str:
+    """
+    Extracts compact background context from OTHER chats so Evelyn can continue a convo
+    with Evan anywhere without mixing Group A's banter into Group B's active thread:
+    - In DM: includes recent messages from all groups (so DM knows what happened in groups).
+    - In a Group: includes ONLY recent DM messages with Evan (never leaks Group A into Group B).
+    """
+    relevant: list[str] = []
+    for entry in messages:
+        cid = entry.get("chat_id")
+        if cid == current_chat_id:
+            continue
+        if current_chat_type == "group" and entry.get("chat_type") != "dm":
+            continue
+        text = (entry.get("text") or "").strip()
+        if not text:
+            continue
+        if entry.get("role") == "evelyn":
+            clabel = (entry.get("chat_label") or "Other").strip()
+            tlabel = (entry.get("time_label") or "").strip()
+            prefix = f"[{clabel} | {tlabel} | Evelyn]" if tlabel else f"[{clabel} | Evelyn]"
+            relevant.append(f"{prefix}: {text}")
+        else:
+            relevant.append(format_stream_message_line(entry))
+
+    if not relevant:
+        return ""
+    return "\n".join(relevant[-max_lines:])
+
 
 def _resolve_send_target(
     raw_target: str,
@@ -374,17 +451,26 @@ def _split_history_and_prompt(
 
 
 # ==============================================================================
-# OWNER DM GEMINI CALLS (USES SHARED CROSS-CHAT WINDOW + PRIVATE BACKGROUND CONTEXT)
+# OWNER DM GEMINI CALLS (ACTIVE DM THREAD + RECENT GROUP MEMORY + PRIVATE CONTEXT)
 # ==============================================================================
 def _ask_dm_gemini_sync(
     prompt: str = "",
     *,
     messages: list[dict[str, Any]] | None = None,
+    current_chat_id: int | None = None,
     background_context: str = "",
 ) -> str:
     client = get_client()
     stream = load_shared_messages() if messages is None else messages
-    coalesced = build_shared_gemini_history(stream)
+    dm_cid = config.OWNER_USER_ID if current_chat_id is None else current_chat_id
+
+    # Keep active chat history strictly scoped to DM so group chatter never hijacks the thread
+    dm_only = [m for m in stream if m.get("chat_id") == dm_cid or m.get("chat_type") == "dm"]
+    other_memory = build_other_chats_memory(
+        stream, current_chat_id=dm_cid, current_chat_type="dm", max_lines=10
+    )
+
+    coalesced = build_shared_gemini_history(dm_only)
 
     extra: list[str] = []
     if prompt:
@@ -395,18 +481,23 @@ def _ask_dm_gemini_sync(
     if not current_prompt:
         return ""
 
-    sys_instruction = DM_SYSTEM_PROMPT
+    sys_parts = [DM_SYSTEM_PROMPT]
+    if other_memory:
+        sys_parts.append(
+            "[RECENT MEMORY FROM GROUP CHATS - AWARENESS ONLY, YOU ARE CURRENTLY IN PRIVATE DM WITH EVAN]\n"
+            f"{other_memory}"
+        )
     if background_context:
-        sys_instruction = (
-            f"{DM_SYSTEM_PROMPT}\n\n"
+        sys_parts.append(
             "[BACKGROUND CONTEXT - SILENT AWARENESS ONLY, DO NOT RECITE OR BRING UP UNLESS RELEVANT]\n"
             f"{background_context}"
         )
+
     chat = client.chats.create(
         model=config.GEMINI_MODEL,
         config=types.GenerateContentConfig(
-            system_instruction=sys_instruction,
-            temperature=0.95,
+            system_instruction="\n\n".join(sys_parts),
+            temperature=0.9,
         ),
         history=prior_history,
     )
@@ -418,6 +509,7 @@ async def ask_dm_gemini(
     prompt: str = "",
     *,
     messages: list[dict[str, Any]] | None = None,
+    current_chat_id: int | None = None,
     background_context: str = "",
     qm: QuotaManager | None = None,
 ) -> str:
@@ -429,21 +521,32 @@ async def ask_dm_gemini(
         _ask_dm_gemini_sync,
         prompt,
         messages=messages,
+        current_chat_id=current_chat_id,
         background_context=background_context,
     )
 
 
 # ==============================================================================
-# GROUP GEMINI CALLS (SHARED CONVERSATION WINDOW, ZERO AUTUMN/TASK DATA)
+# GROUP GEMINI CALLS (SCOPED TO CURRENT GROUP + COMPACT DM CONTINUITY, ZERO AUTUMN DATA)
 # ==============================================================================
 def _ask_group_gemini_sync(
     messages: list[dict[str, Any]],
     *,
+    current_chat_id: int | None = None,
     participant_directory: str = "",
     trigger_note: str = "",
 ) -> str:
     client = get_client()
-    coalesced = build_shared_gemini_history(messages)
+    if current_chat_id is not None:
+        group_only = [m for m in messages if m.get("chat_id") == current_chat_id]
+        dm_memory = build_other_chats_memory(
+            messages, current_chat_id=current_chat_id, current_chat_type="group", max_lines=6
+        )
+    else:
+        group_only = messages
+        dm_memory = ""
+
+    coalesced = build_shared_gemini_history(group_only)
     if not coalesced:
         return ""
 
@@ -457,11 +560,19 @@ def _ask_group_gemini_sync(
     if not current_prompt:
         return ""
 
+    sys_instruction = GROUP_SYSTEM_PROMPT
+    if dm_memory:
+        sys_instruction = (
+            f"{GROUP_SYSTEM_PROMPT}\n\n"
+            "[RECENT DM CONTINUITY WITH EVAN - QUIET BACKGROUND ONLY, DO NOT BLURT OUT UNLESS EVAN CONTINUES IT]\n"
+            f"{dm_memory}"
+        )
+
     chat = client.chats.create(
         model=config.GEMINI_MODEL,
         config=types.GenerateContentConfig(
-            system_instruction=GROUP_SYSTEM_PROMPT,
-            temperature=0.95,
+            system_instruction=sys_instruction,
+            temperature=0.9,
         ),
         history=prior_history,
     )
@@ -472,6 +583,7 @@ def _ask_group_gemini_sync(
 async def ask_group_gemini(
     messages: list[dict[str, Any]],
     *,
+    current_chat_id: int | None = None,
     participant_directory: str = "",
     trigger_note: str = "",
     is_chime_in: bool = False,
@@ -485,6 +597,7 @@ async def ask_group_gemini(
     return await asyncio.to_thread(
         _ask_group_gemini_sync,
         messages,
+        current_chat_id=current_chat_id,
         participant_directory=participant_directory,
         trigger_note=trigger_note,
     )

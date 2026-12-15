@@ -25,6 +25,7 @@ from core.llm import (
     clean_reply,
     parse_routed_messages,
     send_bubbles,
+    wants_cross_chat_routing,
 )
 from core.quota import quota_manager
 from core.roleplay import roleplay_tracker
@@ -312,9 +313,15 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
         speaker_name = user_record["display_name"]
         kl_time_str = now.strftime("%A, %I:%M %p")
-        allow_cross_chat = user.id == config.OWNER_USER_ID
+        known_groups = load_groups()
+        allow_cross_chat = (
+            user.id == config.OWNER_USER_ID
+            and wants_cross_chat_routing(raw_text, known_groups)
+        )
         known_chats_block = (
-            f"\n[KNOWN CHATS]\n{format_known_chats_block()}" if allow_cross_chat else ""
+            f"\n[CROSS-CHAT ROUTING ALLOWED]\n[KNOWN CHATS]\n{format_known_chats_block()}"
+            if allow_cross_chat
+            else "\n[REPLY ONLY IN THIS GROUP - DO NOT USE [[SEND:...]] TAGS]"
         )
 
         bot_wrap_hint = ""
@@ -347,6 +354,7 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
             reply = await ask_group_gemini(
                 messages,
+                current_chat_id=chat.id,
                 participant_directory=directory,
                 trigger_note=trigger_note,
                 is_chime_in=is_chime_in,
@@ -368,7 +376,7 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
             default_chat_id=chat.id,
             default_chat_type="group",
             default_chat_label=chat_label,
-            known_groups=load_groups(),
+            known_groups=known_groups,
             allow_cross_chat=allow_cross_chat,
         )
         if not routed:
@@ -558,6 +566,7 @@ async def handle_bridged_bot_message(
         try:
             reply = await ask_group_gemini(
                 messages,
+                current_chat_id=chat_id,
                 participant_directory=directory,
                 trigger_note=trigger_note,
                 is_chime_in=is_chime_in,

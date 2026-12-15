@@ -135,6 +135,37 @@ class TestCrossChatRoutingAndBubbles(unittest.TestCase):
         self.assertEqual(routed[0][0], -100555)
         self.assertEqual(routed[0][3], "secret message")
 
+    def test_cross_chat_gate_blocks_accidental_sends_and_isolates_groups(self) -> None:
+        known = {
+            "-1005957350263": {"chat_id": -1005957350263, "title": "AI测试聊天区"},
+            "-5203709899": {"chat_id": -5203709899, "title": "the space but its on telegram"},
+        }
+        # Normal casual DM chat MUST NOT enable cross-chat routing
+        self.assertFalse(llm.wants_cross_chat_routing("wait connecting telegram directly to the outbox?", known))
+        self.assertFalse(llm.wants_cross_chat_routing("heyyy how are you doing today", known))
+        # Explicit Owner requests MUST enable cross-chat routing
+        self.assertTrue(llm.wants_cross_chat_routing("reply to wen feng in the ai group", known))
+        self.assertTrue(llm.wants_cross_chat_routing("tell the space group i am coming", known))
+        self.assertTrue(llm.wants_cross_chat_routing("reply to me in dm please", known))
+
+        # Group A messages MUST NOT appear in Group B's other-chats background memory
+        stream = [
+            {"chat_id": 5018698668, "chat_type": "dm", "chat_label": "DM", "time_label": "6:00 PM", "speaker": "Evan", "role": "owner", "text": "my dm note"},
+            {"chat_id": -5203709899, "chat_type": "group", "chat_label": "Group: the space", "time_label": "6:01 PM", "speaker": "DarthStorm", "role": "member", "text": "!tenshi laser gun"},
+            {"chat_id": -1005957350263, "chat_type": "group", "chat_label": "Group: AI测试聊天区", "time_label": "6:02 PM", "speaker": "Evan", "role": "owner", "text": "hey evelyn"},
+        ]
+        ai_group_bg = llm.build_other_chats_memory(
+            stream, current_chat_id=-1005957350263, current_chat_type="group"
+        )
+        self.assertIn("my dm note", ai_group_bg)
+        self.assertNotIn("laser gun", ai_group_bg)
+
+        dm_bg = llm.build_other_chats_memory(
+            stream, current_chat_id=5018698668, current_chat_type="dm"
+        )
+        self.assertIn("laser gun", dm_bg)
+        self.assertIn("hey evelyn", dm_bg)
+
 
 class TestRoleplayTracker(unittest.TestCase):
     def test_off_by_default_activates_on_invite_and_exits_on_inactivity(self) -> None:
