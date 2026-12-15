@@ -1,0 +1,585 @@
+"""Gemini client wrapper, group history coalescing, punctuation filter, and multi-bubble sender."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+import json
+import logging
+import random
+import re
+from typing import Any
+
+from google import genai
+from google.genai import types
+
+from core import config
+from core.prompts import DM_SYSTEM_PROMPT, GROUP_SYSTEM_PROMPT
+from core.quota import QuotaManager, quota_manager
+from core.storage import (
+    add_daily_tasks,
+    complete_daily_tasks,
+    load_daily_tasks,
+    load_reminders,
+    load_shared_messages,
+    save_reminders,
+)
+
+logger = logging.getLogger("evelyn.llm")
+
+_CLIENT: genai.Client | None = None
+
+
+class QuotaExceededError(RuntimeError):
+    """Raised when the daily Gemini quota ceiling has been reached."""
+
+
+def get_client() -> genai.Client:
+    global _CLIENT
+    if _CLIENT is None:
+        if not config.GEMINI_API_KEY:
+            raise RuntimeError("GEMINI_API_KEY is not configured in environment or .env")
+        _CLIENT = genai.Client(api_key=config.GEMINI_API_KEY)
+    return _CLIENT
+
+
+EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F1E0-\U0001F1FF"  # flags
+    "\U0001F300-\U0001F5FF"  # symbols & pictographs
+    "\U0001F600-\U0001F64F"  # emoticons
+    "\U0001F680-\U0001F6FF"  # transport & map
+    "\U0001F700-\U0001F77F"
+    "\U0001F780-\U0001F7FF"
+    "\U0001F800-\U0001F8FF"
+    "\U0001F900-\U0001F9FF"
+    "\U0001FA00-\U0001FAFF"
+    "\U00002600-\U000027BF"  # misc symbols & dingbats
+    "\U0000FE0E-\U0000FE0F"  # variation selectors
+    "\U0000200D"             # ZWJ
+    "\U000020E3"             # combining enclosing keycap
+    "]+",
+    flags=re.UNICODE,
+)
+
+SNAPSHOT_BLOCK_PATTERN = re.compile(
+    r"\[LIVE CONTEXT SNAPSHOT[^\]]*\](?:\n[ \t]*- .*)*\n*"
+)
+
+CHAT_UPDATE_HINT_PATTERN = re.compile(
+    r"\b(remind|reminder|check\s*in|check\s*on|ping|nudge|wake|alarm|"
+    r"every\s*day|daily|o'clock|mins?|minutes?|hours?|hrs?|"
+    r"tasks?|to-?do|goals?|finish|finished|complete|completed|done\s+with|"
+    r"checked\s+off|crossed\s+off|want\s+to|plan(?:ning)?\s+to|need\s+to|going\s+to)\b"
+    r"|\b\d{1,2}:\d{2}\b|\bat\s+\d{1,2}\b|\b\d{1,2}\s*(?:am|pm)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_snapshot_block(text: str) -> str:
+    return SNAPSHOT_BLOCK_PATTERN.sub("", text).strip()
+
+
+def clean_reply(text: str) -> str:
+    """Enforces zero emojis, zero em/en-dashes, zero semicolons, and no markdown formatting."""
+    if not text:
+        return ""
+    cleaned = EMOJI_PATTERN.sub("", text)
+    # Replace em-dash and en-dash cleanly with comma
+    cleaned = re.sub(r"[ \t]*[\u2014\u2013][ \t]*", ", ", cleaned)
+    # Replace semicolons with commas
+    cleaned = cleaned.replace(";", ",")
+    # Strip markdown bold/italic wrappers and heading markers while keeping plain line breaks
+    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"__(.+?)__", r"\1", cleaned)
+    cleaned = re.sub(r"\*([^\s*][^*]*?[^\s*])\*", r"(\1)", cleaned)
+    cleaned = re.sub(r"(?m)^[ \t]*#{1,6}[ \t]+", "", cleaned)
+    # Clean accidental double punctuation from dash replacement
+    cleaned = re.sub(r",\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"([.!?])\s*,+", r"\1", cleaned)
+    # Collapse horizontal whitespace per line while preserving newlines
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in cleaned.splitlines()]
+    cleaned = "\n".join(lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = re.sub(r"^,\s+", "", cleaned)
+    return cleaned.strip()
+
+
+def split_bubbles(text: str, max_bubbles: int | None = None) -> list[str]:
+    """Splits a model response on || into clean consecutive bubbles (capped at max_bubbles)."""
+    if not text:
+        return []
+    cap = config.MAX_BUBBLES if max_bubbles is None else max_bubbles
+    raw_parts = [clean_reply(part) for part in text.split("||")]
+    parts = [p for p in raw_parts if p]
+    if not parts:
+        return []
+    if len(parts) > cap:
+        head = parts[: cap - 1]
+        tail = " ".join(parts[cap - 1 :])
+        parts = head + [tail]
+    return parts
+
+
+def clean_for_history(text: str, max_bubbles: int | None = None) -> str:
+    """Cleans each bubble while preserving || so history reinforces multi-bubble texting."""
+    bubbles = split_bubbles(text, max_bubbles=max_bubbles)
+    return " || ".join(bubbles).strip()
+
+
+# ==============================================================================
+# CROSS-CHAT ROUTING PARSER ([[SEND:dm]] / [[SEND:group:<chat_id>]])
+# ==============================================================================
+SEND_DIRECTIVE_PATTERN = re.compile(r"\[\[\s*SEND\s*:\s*([^\]]+?)\s*\]\]", re.IGNORECASE)
+
+
+def _resolve_send_target(
+    raw_target: str,
+    *,
+    known_groups: dict[str, dict[str, Any]],
+) -> tuple[int, str, str] | None:
+    """Resolves a target string like 'dm', 'group:-100123', or a group title."""
+    target = raw_target.strip().strip('"').strip("'")
+    lower = target.lower()
+    if lower in ("dm", "private", "evan", f"dm:{config.OWNER_USER_ID}"):
+        return (config.OWNER_USER_ID, "dm", "DM")
+
+    if lower.startswith("group:"):
+        candidate = target.split(":", 1)[1].strip().strip('"').strip("'")
+    else:
+        candidate = target
+
+    # 1) Direct numeric chat_id match
+    if re.fullmatch(r"-?\d+", candidate):
+        cid = int(candidate)
+        if cid == config.OWNER_USER_ID:
+            return (config.OWNER_USER_ID, "dm", "DM")
+        if config.ALLOWED_GROUP_IDS and cid not in config.ALLOWED_GROUP_IDS:
+            return None
+        info = known_groups.get(str(cid))
+        if info:
+            title = info.get("title") or f"Group {cid}"
+            return (cid, "group", f"Group: {title}")
+        return None
+
+    # 2) Case-insensitive title match (exact first, then substring)
+    cand_lower = candidate.lower()
+    if not cand_lower:
+        return None
+    for info in known_groups.values():
+        cid = int(info.get("chat_id", 0))
+        if config.ALLOWED_GROUP_IDS and cid not in config.ALLOWED_GROUP_IDS:
+            continue
+        title = (info.get("title") or "").strip()
+        if title.lower() == cand_lower:
+            return (cid, "group", f"Group: {title}")
+    for info in known_groups.values():
+        cid = int(info.get("chat_id", 0))
+        if config.ALLOWED_GROUP_IDS and cid not in config.ALLOWED_GROUP_IDS:
+            continue
+        title = (info.get("title") or "").strip()
+        if title and (cand_lower in title.lower() or title.lower() in cand_lower):
+            return (cid, "group", f"Group: {title}")
+    return None
+
+
+def parse_routed_messages(
+    raw_text: str,
+    *,
+    default_chat_id: int,
+    default_chat_type: str,
+    default_chat_label: str,
+    known_groups: dict[str, dict[str, Any]],
+    allow_cross_chat: bool,
+) -> list[tuple[int, str, str, str]]:
+    """
+    Parses optional [[SEND:...]] directives from Evelyn's output into
+    [(chat_id, chat_type, chat_label, message_text), ...].
+    - Always strips any [[SEND:...]] markup so raw tags are never sent to Telegram.
+    - When allow_cross_chat is False (non-owner group member), restricts delivery strictly
+      to the current default chat.
+    """
+    if not raw_text or not raw_text.strip():
+        return []
+
+    matches = list(SEND_DIRECTIVE_PATTERN.finditer(raw_text))
+    if not matches:
+        return [(default_chat_id, default_chat_type, default_chat_label, raw_text.strip())]
+
+    if not allow_cross_chat:
+        stripped = SEND_DIRECTIVE_PATTERN.sub("", raw_text).strip()
+        if not stripped:
+            return []
+        return [(default_chat_id, default_chat_type, default_chat_label, stripped)]
+
+    routed: list[tuple[int, str, str, str]] = []
+
+    # Any text before the first directive belongs to the current default chat
+    leading = raw_text[: matches[0].start()].strip()
+    if leading:
+        routed.append((default_chat_id, default_chat_type, default_chat_label, leading))
+
+    for i, m in enumerate(matches):
+        seg_start = m.end()
+        seg_end = matches[i + 1].start() if i + 1 < len(matches) else len(raw_text)
+        seg_text = raw_text[seg_start:seg_end].strip()
+        if not seg_text:
+            continue
+        resolved = _resolve_send_target(m.group(1), known_groups=known_groups)
+        if resolved is None:
+            logger.warning("Ignoring unknown or disallowed SEND target: %s", m.group(1))
+            continue
+        cid, ctype, clabel = resolved
+        routed.append((cid, ctype, clabel, seg_text))
+
+    return routed
+
+
+async def send_bubbles(
+    bot,
+    chat_id: int,
+    text: str,
+    *,
+    reply_to_message_id: int | None = None,
+    max_bubbles: int | None = None,
+) -> str:
+    """Sends 1..max_bubbles natural Telegram messages with typing pauses between bubbles."""
+    bubbles = split_bubbles(text, max_bubbles=max_bubbles)
+    if not bubbles:
+        return ""
+
+    for idx, bubble in enumerate(bubbles):
+        if idx > 0:
+            try:
+                await bot.send_chat_action(chat_id=chat_id, action="typing")
+            except Exception:
+                pass
+            await asyncio.sleep(random.uniform(0.6, 1.1))
+
+        for start in range(0, len(bubble), 4000):
+            chunk = bubble[start : start + 4000]
+            kwargs: dict[str, Any] = {"chat_id": chat_id, "text": chunk}
+            if idx == 0 and start == 0 and reply_to_message_id is not None:
+                kwargs["reply_to_message_id"] = reply_to_message_id
+            await bot.send_message(**kwargs)
+
+    return " ".join(bubbles)
+
+
+# ==============================================================================
+# SHARED CROSS-CHAT HISTORY COALESCING (STRICT ALTERNATION)
+# ==============================================================================
+def format_stream_message_line(entry: dict[str, Any]) -> str:
+    """Formats a single message with chat location (DM vs Group), speaker, role, and reply-to."""
+    chat_label = (entry.get("chat_label") or "").strip()
+    time_label = (entry.get("time_label") or "").strip()
+    speaker = entry.get("speaker") or "Someone"
+    username = (entry.get("username") or "").lstrip("@").strip()
+    role = entry.get("role") or "member"
+    role_tag = "owner, she/her" if role == "owner" else role
+
+    if username:
+        who = f"{speaker} (@{username}, {role_tag})"
+    else:
+        who = f"{speaker} ({role_tag})"
+
+    meta_parts = [p for p in (chat_label, time_label, who) if p]
+    prefix = f"[{' | '.join(meta_parts)}]"
+
+    reply_to = entry.get("reply_to")
+    if isinstance(reply_to, dict) and reply_to.get("speaker"):
+        target = reply_to["speaker"]
+        snippet = (reply_to.get("snippet") or "").strip()
+        if snippet:
+            prefix += f' (replying to {target}: "{snippet}")'
+        else:
+            prefix += f" (replying to {target})"
+
+    body = (entry.get("text") or "").strip()
+    return f"{prefix}: {body}"
+
+
+# Backwards-compatible alias
+format_group_message_line = format_stream_message_line
+
+
+def build_shared_gemini_history(
+    messages: list[dict[str, Any]],
+    *,
+    max_messages: int | None = None,
+) -> list[types.Content]:
+    """
+    Converts raw chronological messages (DM + groups) into a strictly alternating Gemini history.
+    - Consecutive non-Evelyn messages are merged into a single role='user' Content block.
+    - Evelyn messages map to role='model' (consecutive ones merged if any).
+    - Guarantees the first element is always role='user'.
+    """
+    limit = config.MAX_SHARED_CONTEXT_MESSAGES if max_messages is None else max_messages
+    window = messages[-limit:] if limit > 0 else list(messages)
+
+    coalesced: list[tuple[str, list[str]]] = []
+    for entry in window:
+        text = (entry.get("text") or "").strip()
+        if not text:
+            continue
+        is_model = entry.get("role") == "evelyn"
+        gemini_role = "model" if is_model else "user"
+        line = text if is_model else format_stream_message_line(entry)
+
+        if coalesced and coalesced[-1][0] == gemini_role:
+            coalesced[-1][1].append(line)
+        else:
+            coalesced.append((gemini_role, [line]))
+
+    # Gemini history must begin with a user turn
+    while coalesced and coalesced[0][0] != "user":
+        coalesced.pop(0)
+
+    return [
+        types.Content(
+            role=role,
+            parts=[types.Part.from_text(text="\n".join(lines))],
+        )
+        for role, lines in coalesced
+    ]
+
+
+# Backwards-compatible alias
+build_group_gemini_history = build_shared_gemini_history
+
+
+def _split_history_and_prompt(
+    coalesced: list[types.Content],
+    extra_sections: list[str],
+) -> tuple[list[types.Content], str]:
+    """
+    Splits a strictly alternating history into (prior_history, final_user_prompt)
+    so prior_history is empty or ends in role='model', and send_message(final_user_prompt)
+    always produces valid alternation.
+    """
+    sections: list[str] = []
+    if coalesced and coalesced[-1].role == "user":
+        prior_history = coalesced[:-1]
+        latest_text = (coalesced[-1].parts[0].text or "").strip()
+        if latest_text:
+            sections.append(latest_text)
+    else:
+        prior_history = list(coalesced)
+
+    for sec in extra_sections:
+        if sec and sec.strip():
+            sections.append(sec.strip())
+
+    return prior_history, "\n\n".join(sections)
+
+
+# ==============================================================================
+# OWNER DM GEMINI CALLS (USES SHARED CROSS-CHAT WINDOW + PRIVATE BACKGROUND CONTEXT)
+# ==============================================================================
+def _ask_dm_gemini_sync(
+    prompt: str = "",
+    *,
+    messages: list[dict[str, Any]] | None = None,
+    background_context: str = "",
+) -> str:
+    client = get_client()
+    stream = load_shared_messages() if messages is None else messages
+    coalesced = build_shared_gemini_history(stream)
+
+    extra: list[str] = []
+    if prompt:
+        extra.append(prompt)
+    extra.append("[CURRENT CHAT: Private DM with Evan (owner, she/her).]")
+
+    prior_history, current_prompt = _split_history_and_prompt(coalesced, extra)
+    if not current_prompt:
+        return ""
+
+    sys_instruction = DM_SYSTEM_PROMPT
+    if background_context:
+        sys_instruction = (
+            f"{DM_SYSTEM_PROMPT}\n\n"
+            "[BACKGROUND CONTEXT - SILENT AWARENESS ONLY, DO NOT RECITE OR BRING UP UNLESS RELEVANT]\n"
+            f"{background_context}"
+        )
+    chat = client.chats.create(
+        model=config.GEMINI_MODEL,
+        config=types.GenerateContentConfig(
+            system_instruction=sys_instruction,
+            temperature=0.95,
+        ),
+        history=prior_history,
+    )
+    response = chat.send_message(current_prompt)
+    return (response.text or "").strip()
+
+
+async def ask_dm_gemini(
+    prompt: str = "",
+    *,
+    messages: list[dict[str, Any]] | None = None,
+    background_context: str = "",
+    qm: QuotaManager | None = None,
+) -> str:
+    manager = qm or quota_manager
+    allowed = await manager.acquire("dm", wait_for_rpm=True)
+    if not allowed:
+        raise QuotaExceededError("Daily Gemini quota reached for DM.")
+    return await asyncio.to_thread(
+        _ask_dm_gemini_sync,
+        prompt,
+        messages=messages,
+        background_context=background_context,
+    )
+
+
+# ==============================================================================
+# GROUP GEMINI CALLS (SHARED CONVERSATION WINDOW, ZERO AUTUMN/TASK DATA)
+# ==============================================================================
+def _ask_group_gemini_sync(
+    messages: list[dict[str, Any]],
+    *,
+    participant_directory: str = "",
+    trigger_note: str = "",
+) -> str:
+    client = get_client()
+    coalesced = build_shared_gemini_history(messages)
+    if not coalesced:
+        return ""
+
+    extra: list[str] = []
+    if participant_directory:
+        extra.append(f"[GROUP PARTICIPANTS]\n{participant_directory}")
+    if trigger_note:
+        extra.append(trigger_note)
+
+    prior_history, current_prompt = _split_history_and_prompt(coalesced, extra)
+    if not current_prompt:
+        return ""
+
+    chat = client.chats.create(
+        model=config.GEMINI_MODEL,
+        config=types.GenerateContentConfig(
+            system_instruction=GROUP_SYSTEM_PROMPT,
+            temperature=0.95,
+        ),
+        history=prior_history,
+    )
+    response = chat.send_message(current_prompt)
+    return (response.text or "").strip()
+
+
+async def ask_group_gemini(
+    messages: list[dict[str, Any]],
+    *,
+    participant_directory: str = "",
+    trigger_note: str = "",
+    is_chime_in: bool = False,
+    qm: QuotaManager | None = None,
+) -> str | None:
+    manager = qm or quota_manager
+    lane = "group_chime" if is_chime_in else "group"
+    allowed = await manager.acquire(lane, wait_for_rpm=not is_chime_in)
+    if not allowed:
+        return None
+    return await asyncio.to_thread(
+        _ask_group_gemini_sync,
+        messages,
+        participant_directory=participant_directory,
+        trigger_note=trigger_note,
+    )
+
+
+# ==============================================================================
+# DM-ONLY REMINDER & DAILY TASK EXTRACTOR
+# ==============================================================================
+def _is_valid_hhmm(value: str) -> bool:
+    if not isinstance(value, str) or len(value) != 5 or value[2] != ":":
+        return False
+    hh, mm = value[:2], value[3:]
+    return hh.isdigit() and mm.isdigit() and 0 <= int(hh) <= 23 and 0 <= int(mm) <= 59
+
+
+def _extract_chat_updates_sync(user_message: str, now: datetime) -> None:
+    today_str = now.strftime("%Y-%m-%d")
+    current_tasks = load_daily_tasks(today_str)
+    task_summary = (
+        ", ".join(t["text"] for t in current_tasks if not t.get("done"))
+        if current_tasks
+        else "None"
+    )
+
+    extractor_prompt = (
+        f"Current date and time: {now.strftime('%Y-%m-%d %H:%M (%A)')}.\n"
+        f"Current open daily tasks for today: {task_summary}\n"
+        f'User message: "{user_message}"\n\n'
+        "Extract ONLY what the user explicitly stated in this message and return a JSON object with three keys:\n"
+        '1. "reminders": array of {"time": "HH:MM" (24-hour), "reason": "short text", "recurring": true/false}. '
+        "Include an item ONLY if the user explicitly asked to be checked on or reminded at a specific time (or in X minutes/hours, or daily). Otherwise [].\n"
+        '2. "add_tasks": array of short strings for daily tasks the user explicitly says they want to complete today. Otherwise [].\n'
+        '3. "complete_tasks": array of strings matching any current open daily task the user explicitly says they finished/completed. Otherwise [].\n'
+        "Return ONLY raw JSON."
+    )
+
+    try:
+        client = get_client()
+        res = client.models.generate_content(
+            model=config.GEMINI_MODEL,
+            contents=extractor_prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        cleaned = (res.text or "{}").strip()
+        cleaned = cleaned.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, dict):
+            return
+
+        new_reminders = parsed.get("reminders", [])
+        if isinstance(new_reminders, list) and new_reminders:
+            reminders = load_reminders()
+            added_any = False
+            for item in new_reminders:
+                if isinstance(item, dict) and _is_valid_hhmm(item.get("time", "")):
+                    reminders.append(
+                        {
+                            "time": item["time"],
+                            "reason": str(item.get("reason", "Check-in")).strip() or "Check-in",
+                            "recurring": bool(item.get("recurring", False)),
+                            "last_triggered_date": "",
+                        }
+                    )
+                    added_any = True
+            if added_any:
+                save_reminders(reminders)
+
+        new_tasks = parsed.get("add_tasks", [])
+        if isinstance(new_tasks, list) and new_tasks:
+            clean_titles = [str(t).strip() for t in new_tasks if str(t).strip()]
+            if clean_titles:
+                add_daily_tasks(today_str, clean_titles)
+
+        done_tasks = parsed.get("complete_tasks", [])
+        if isinstance(done_tasks, list) and done_tasks:
+            clean_done = [str(t).strip() for t in done_tasks if str(t).strip()]
+            if clean_done:
+                complete_daily_tasks(today_str, clean_done)
+
+    except Exception as exc:
+        logger.warning("Chat update extraction skipped: %s", exc)
+
+
+async def extract_chat_updates(
+    user_message: str,
+    now: datetime,
+    *,
+    qm: QuotaManager | None = None,
+) -> None:
+    """DM-only conditional reminder & daily task extractor."""
+    if not CHAT_UPDATE_HINT_PATTERN.search(user_message):
+        return
+    manager = qm or quota_manager
+    allowed = await manager.acquire("dm", wait_for_rpm=False)
+    if not allowed:
+        logger.info("Skipping chat update extraction due to quota guard")
+        return
+    await asyncio.to_thread(_extract_chat_updates_sync, user_message, now)

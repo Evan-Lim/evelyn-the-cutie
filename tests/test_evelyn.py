@@ -1,0 +1,450 @@
+"""Unit tests covering punctuation filter, group history coalescing, privacy firewall, quota, and triggers."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+from datetime import datetime
+from pathlib import Path
+import random
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from core import config, handlers_dm, handlers_group, llm, prompts, storage
+from core.quota import QuotaManager
+from core.roleplay import RoleplayTracker
+
+
+class TestCleanReplyAndBubbles(unittest.TestCase):
+    def test_strips_emojis_dashes_semicolons_and_markdown(self) -> None:
+        raw = "Hey cutie~ 😊🔥 — I **really** think we can do this!!; it is totally fine – trust me! ✨"
+        cleaned = llm.clean_reply(raw)
+        self.assertNotIn("😊", cleaned)
+        self.assertNotIn("🔥", cleaned)
+        self.assertNotIn("✨", cleaned)
+        self.assertNotIn("\u2014", cleaned)
+        self.assertNotIn("\u2013", cleaned)
+        self.assertNotIn(";", cleaned)
+        self.assertNotIn("**", cleaned)
+        self.assertIn("Hey cutie~", cleaned)
+        self.assertIn("!!", cleaned)
+        self.assertIn("really", cleaned)
+
+    def test_preserves_schedule_newlines_strips_headers(self) -> None:
+        raw = "## Afternoon Plan\n2:00 PM - 3:00 PM: circuits review\n3:00 PM - 3:30 PM: break"
+        cleaned = llm.clean_reply(raw)
+        self.assertFalse(cleaned.startswith("#"))
+        self.assertEqual(len(cleaned.splitlines()), 3)
+
+    def test_split_bubbles_caps_and_cleans(self) -> None:
+        raw = "wait seriously?? 😂 || okay hold on — tell me everything; right now || part 3 || part 4"
+        bubbles = llm.split_bubbles(raw, max_bubbles=3)
+        self.assertEqual(len(bubbles), 3)
+        self.assertEqual(bubbles[0], "wait seriously??")
+        self.assertNotIn(";", bubbles[1])
+        self.assertNotIn("\u2014", bubbles[1])
+        self.assertIn("part 3", bubbles[2])
+        self.assertIn("part 4", bubbles[2])
+
+
+class TestPronounsAndPersonaPrompts(unittest.TestCase):
+    def test_owner_pronouns_are_she_her(self) -> None:
+        # Ensure Evan is referred to as she/her, never he/him/his
+        for text in (prompts.DM_SYSTEM_PROMPT, prompts.GROUP_SYSTEM_PROMPT):
+            self.assertNotRegex(text, r"\b(him|his)\b")
+            self.assertNotRegex(text, r"\bhe is\b")
+        self.assertIn("she/her", prompts.DM_SYSTEM_PROMPT)
+        self.assertIn("she/her", prompts.GROUP_SYSTEM_PROMPT)
+
+    def test_english_only_roleplay_and_kind_girlfriend_rules_present(self) -> None:
+        self.assertIn("strictly in natural English", prompts.CORE_HUMAN_RULES)
+        self.assertIn("Never act lazy", prompts.CORE_HUMAN_RULES)
+        self.assertIn("never scold", prompts.CORE_HUMAN_RULES)
+        self.assertIn("science stuff", prompts.CORE_HUMAN_RULES)
+        self.assertIn("reading books", prompts.CORE_HUMAN_RULES)
+        self.assertIn("coding a lot", prompts.CORE_HUMAN_RULES)
+        self.assertIn("4 or 5 short texts", prompts.CORE_HUMAN_RULES)
+        self.assertIn("Roleplay rule", prompts.CORE_HUMAN_RULES)
+        self.assertIn("go by Evie", prompts.CORE_HUMAN_RULES)
+        self.assertIn("adorable, bright girl", prompts.DM_SYSTEM_PROMPT)
+        self.assertIn("super cute, sharp girl", prompts.GROUP_SYSTEM_PROMPT)
+        self.assertIn("too unrealistic", prompts.GROUP_SYSTEM_PROMPT)
+        self.assertIn("Late Night", prompts.CORE_HUMAN_RULES)
+        self.assertIn("Morning", prompts.CORE_HUMAN_RULES)
+        self.assertIn("~", prompts.CORE_HUMAN_RULES)
+
+
+class TestCrossChatRoutingAndBubbles(unittest.TestCase):
+    def test_allows_up_to_five_bubbles_by_default(self) -> None:
+        raw = "one || two || three || four || five || six"
+        bubbles = llm.split_bubbles(raw)
+        self.assertEqual(len(bubbles), 5)
+        self.assertIn("five", bubbles[4])
+        self.assertIn("six", bubbles[4])
+
+    def test_routes_by_group_id_and_title_and_dual_targets(self) -> None:
+        known = {
+            "-100555": {"chat_id": -100555, "title": "Physics Gang"},
+            "-100777": {"chat_id": -100777, "title": "Study Squad"},
+        }
+        raw = (
+            "[[SEND:group:-100555]]\n"
+            "hey guys!! || Evan says hi~\n"
+            "[[SEND:dm]]\n"
+            "sent it for you cutie~"
+        )
+        routed = llm.parse_routed_messages(
+            raw,
+            default_chat_id=config.OWNER_USER_ID,
+            default_chat_type="dm",
+            default_chat_label="DM",
+            known_groups=known,
+            allow_cross_chat=True,
+        )
+        self.assertEqual(len(routed), 2)
+        self.assertEqual(routed[0][:3], (-100555, "group", "Group: Physics Gang"))
+        self.assertEqual(routed[1][:3], (config.OWNER_USER_ID, "dm", "DM"))
+
+        # Group title fallback
+        routed_by_name = llm.parse_routed_messages(
+            "[[SEND:Study Squad]]\nready to code!",
+            default_chat_id=config.OWNER_USER_ID,
+            default_chat_type="dm",
+            default_chat_label="DM",
+            known_groups=known,
+            allow_cross_chat=True,
+        )
+        self.assertEqual(len(routed_by_name), 1)
+        self.assertEqual(routed_by_name[0][:3], (-100777, "group", "Group: Study Squad"))
+
+    def test_non_owner_cannot_redirect_to_dm_or_other_groups(self) -> None:
+        known = {"-100555": {"chat_id": -100555, "title": "Physics Gang"}}
+        raw = "[[SEND:dm]]\nsecret message"
+        routed = llm.parse_routed_messages(
+            raw,
+            default_chat_id=-100555,
+            default_chat_type="group",
+            default_chat_label="Group: Physics Gang",
+            known_groups=known,
+            allow_cross_chat=False,
+        )
+        self.assertEqual(len(routed), 1)
+        self.assertEqual(routed[0][0], -100555)
+        self.assertEqual(routed[0][3], "secret message")
+
+
+class TestRoleplayTracker(unittest.TestCase):
+    def test_off_by_default_activates_on_invite_and_exits_on_inactivity(self) -> None:
+        tracker = RoleplayTracker(inactivity_seconds=600.0, max_non_rp_messages=3)
+        # Off by default on normal chat (even with regular non-action parentheses)
+        self.assertFalse(tracker.update("dm_1", "hey how are you (just checking)", now_mono=100.0))
+        # Activates when user invites roleplay
+        self.assertTrue(tracker.update("dm_1", "*hands you a coffee* let's roleplay!", now_mono=200.0))
+        # Stays active for 1-2 normal messages within timeout
+        self.assertTrue(tracker.update("dm_1", "thanks, where should we sit?", now_mono=220.0))
+        self.assertTrue(tracker.update("dm_1", "by the window?", now_mono=240.0))
+        # Auto-exits on 3rd consecutive normal message without RP cues
+        self.assertFalse(tracker.update("dm_1", "anyway did you finish that book", now_mono=260.0))
+
+    def test_exits_on_timeout_and_explicit_stop(self) -> None:
+        tracker = RoleplayTracker(inactivity_seconds=600.0, max_non_rp_messages=3)
+        self.assertTrue(tracker.update("dm_2", "(pokes your cheek) hi", now_mono=100.0))
+        # Auto-exits after inactivity timeout
+        self.assertFalse(tracker.update("dm_2", "hello?", now_mono=800.0))
+        # Explicit stop exits immediately
+        self.assertTrue(tracker.update("dm_2", "let's rp studying in a cafe", now_mono=900.0))
+        self.assertFalse(tracker.update("dm_2", "okay stop roleplay", now_mono=910.0))
+
+
+class TestGroupHistoryCoalescing(unittest.TestCase):
+    def test_five_consecutive_messages_from_three_users_collapse_to_one_user_turn(self) -> None:
+        messages = [
+            {"time_label": "2:30 PM", "speaker": "Jason", "username": "jason_lim", "role": "member", "text": "anyone eating later", "reply_to": None},
+            {"time_label": "2:31 PM", "speaker": "Evan", "username": "evan_l", "role": "owner", "text": "maybe at 7", "reply_to": {"speaker": "Jason", "snippet": "anyone eating later"}},
+            {"time_label": "2:31 PM", "speaker": "Alex", "username": "alex_k", "role": "member", "text": "im down for ramen", "reply_to": None},
+            {"time_label": "2:32 PM", "speaker": "Jason", "username": "jason_lim", "role": "member", "text": "ramen sounds solid", "reply_to": None},
+            {"time_label": "2:32 PM", "speaker": "Evan", "username": "evan_l", "role": "owner", "text": "evelyn what do you think", "reply_to": None},
+        ]
+        history = llm.build_group_gemini_history(messages)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0].role, "user")
+        combined = history[0].parts[0].text
+        self.assertIn("Jason (@jason_lim, member)", combined)
+        self.assertIn("Evan (@evan_l, owner, she/her)", combined)
+        self.assertIn("Alex (@alex_k, member)", combined)
+        self.assertIn('replying to Jason: "anyone eating later"', combined)
+
+    def test_shared_context_bridges_dm_and_group_with_valid_alternation(self) -> None:
+        stream = [
+            {"chat_label": "DM", "time_label": "3:00 PM", "speaker": "Evan", "username": "evan_l", "role": "owner", "text": "thinking of making a physics sim", "reply_to": None},
+            {"chat_label": "DM", "time_label": "3:01 PM", "speaker": "Evelyn", "username": "evelyn_bot", "role": "evelyn", "text": "ooh yesss!! what kind?", "reply_to": None},
+            {"chat_label": "Group: Study Squad", "time_label": "3:05 PM", "speaker": "Jason", "username": "jason_lim", "role": "member", "text": "hey what are we building tonight", "reply_to": None},
+            {"chat_label": "Group: Study Squad", "time_label": "3:06 PM", "speaker": "Evan", "username": "evan_l", "role": "owner", "text": "evelyn tell him about my sim idea", "reply_to": None},
+        ]
+        history = llm.build_shared_gemini_history(stream)
+        self.assertEqual([h.role for h in history], ["user", "model", "user"])
+        self.assertIn("[DM | 3:00 PM | Evan (@evan_l, owner, she/her)]", history[0].parts[0].text)
+        self.assertIn("[Group: Study Squad | 3:05 PM | Jason (@jason_lim, member)]", history[2].parts[0].text)
+        self.assertIn("[Group: Study Squad | 3:06 PM | Evan (@evan_l, owner, she/her)]", history[2].parts[0].text)
+
+    def test_leading_model_dropped_and_strict_alternation_preserved(self) -> None:
+        messages = [
+            {"time_label": "2:00 PM", "speaker": "Evelyn", "username": "evelynbot", "role": "evelyn", "text": "old orphan msg", "reply_to": None},
+            {"time_label": "2:01 PM", "speaker": "Jason", "username": "jason_lim", "role": "member", "text": "hey", "reply_to": None},
+            {"time_label": "2:02 PM", "speaker": "Alex", "username": "alex_k", "role": "member", "text": "yo", "reply_to": None},
+            {"time_label": "2:03 PM", "speaker": "Evelyn", "username": "evelynbot", "role": "evelyn", "text": "hey guys", "reply_to": None},
+            {"time_label": "2:04 PM", "speaker": "Evelyn", "username": "evelynbot", "role": "evelyn", "text": "whats up", "reply_to": None},
+            {"time_label": "2:05 PM", "speaker": "Evan", "username": "evan_l", "role": "owner", "text": "not much", "reply_to": None},
+        ]
+        history = llm.build_group_gemini_history(messages)
+        roles = [item.role for item in history]
+        self.assertEqual(roles, ["user", "model", "user"])
+
+
+class TestQuotaManager(unittest.IsolatedAsyncioTestCase):
+    async def test_group_blocked_at_owner_reserve_while_dm_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            qm = QuotaManager(
+                Path(tmp) / "quota.json",
+                daily_limit=10,
+                owner_reserve=3,
+                chime_in_daily_cap=5,
+                rpm_soft_cap=100,
+            )
+            # First 5 calls: group_chime allowed
+            for _ in range(5):
+                self.assertTrue(await qm.acquire("group_chime", wait_for_rpm=False))
+            # 6th call: chime-in blocked (hit chime_in_daily_cap=5), regular group allowed up to 7
+            self.assertFalse(await qm.acquire("group_chime", wait_for_rpm=False))
+            self.assertTrue(await qm.acquire("group", wait_for_rpm=False))
+            self.assertTrue(await qm.acquire("group", wait_for_rpm=False))
+            # Now at 7/10 (remaining 3 = owner_reserve) -> group MUST be blocked
+            self.assertFalse(await qm.acquire("group", wait_for_rpm=False))
+            # Owner DM MUST still pass for the remaining 3 calls
+            for _ in range(3):
+                self.assertTrue(await qm.acquire("dm", wait_for_rpm=False))
+            # Now at 10/10 -> DM also blocked
+            self.assertFalse(await qm.acquire("dm", wait_for_rpm=False))
+
+
+class TestPrivacyFirewallAndGroupTriggers(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        handlers_group.reset_group_runtime()
+
+    def test_group_handler_module_does_not_import_supabase_or_dm_storage(self) -> None:
+        src = Path(handlers_group.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    imported.add(node.module)
+                for alias in node.names:
+                    imported.add(alias.name)
+        for forbidden in (
+            "core.supabase_client",
+            "supabase_client",
+            "fetch_autumn_data",
+            "load_dm_history",
+            "load_daily_tasks",
+            "load_reminders",
+        ):
+            self.assertNotIn(forbidden, imported)
+
+    async def test_group_non_text_sticker_buffered_without_crashing_or_calling_gemini(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with (
+                patch.object(config, "DATA_DIR", tmp_path),
+                patch.object(config, "CHATS_DIR", tmp_path / "chats"),
+                patch.object(config, "SHARED_STREAM_FILE", tmp_path / "chats" / "shared_stream.json"),
+                patch.object(config, "GROUPS_FILE", tmp_path / "groups.json"),
+                patch.object(config, "USERS_FILE", tmp_path / "users.json"),
+                patch("core.handlers_group.ask_group_gemini", new_callable=AsyncMock) as mock_gemini,
+            ):
+                update = MagicMock()
+                update.effective_chat.id = -100999
+                update.effective_chat.type = "group"
+                update.effective_chat.title = "Friends"
+                update.effective_user.id = 555
+                update.effective_user.is_bot = False
+                update.effective_user.first_name = "Maya"
+                update.effective_user.username = "maya_t"
+                update.message.text = None
+                update.message.caption = None
+                update.message.sticker = MagicMock()
+                update.message.reply_to_message = None
+
+                context = MagicMock()
+                context.bot_data = {"bot_id": 111111, "bot_username": "evelyn_bot"}
+
+                await handlers_group.handle_group_message(update, context)
+                mock_gemini.assert_not_called()
+                buffered = storage.load_shared_messages()
+                self.assertEqual(len(buffered), 1)
+                self.assertEqual(buffered[0]["text"], "[sent a sticker]")
+                self.assertEqual(buffered[0]["chat_label"], "Group: Friends")
+
+    async def test_unauthorized_private_dm_is_ignored_silently(self) -> None:
+        with (
+            patch.object(config, "ALLOW_OTHER_DMS", False),
+            patch("core.handlers_dm.ask_dm_gemini", new_callable=AsyncMock) as mock_gemini,
+            patch("core.handlers_dm.fetch_autumn_data", new_callable=AsyncMock) as mock_autumn,
+        ):
+            update = MagicMock()
+            update.effective_chat.id = 777777
+            update.effective_chat.type = "private"
+            update.effective_user.id = 777777
+            update.effective_user.is_bot = False
+            update.message.text = "hi who is this"
+            update.message.reply_text = AsyncMock()
+
+            context = MagicMock()
+            await handlers_dm.handle_private_message(update, context)
+
+            mock_gemini.assert_not_called()
+            mock_autumn.assert_not_called()
+            update.message.reply_text.assert_not_called()
+
+    async def test_group_message_never_calls_fetch_autumn_data_and_buffers_silently(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with (
+                patch.object(config, "DATA_DIR", tmp_path),
+                patch.object(config, "CHATS_DIR", tmp_path / "chats"),
+                patch.object(config, "SHARED_STREAM_FILE", tmp_path / "chats" / "shared_stream.json"),
+                patch.object(config, "GROUPS_FILE", tmp_path / "groups.json"),
+                patch.object(config, "USERS_FILE", tmp_path / "users.json"),
+                patch.object(config, "GROUP_CHIME_IN_ENABLED", False),
+                patch("core.supabase_client.fetch_autumn_data", new_callable=AsyncMock) as mock_autumn,
+                patch("core.handlers_group.ask_group_gemini", new_callable=AsyncMock) as mock_gemini,
+            ):
+                update = MagicMock()
+                update.effective_chat.id = -100123456
+                update.effective_chat.type = "supergroup"
+                update.effective_chat.title = "Physics Gang"
+                update.effective_user.id = 987654321
+                update.effective_user.is_bot = False
+                update.effective_user.first_name = "Jason"
+                update.effective_user.username = "jason_lim"
+                update.message.text = "anyone grabbing dinner at 7?"
+                update.message.caption = None
+                update.message.reply_to_message = None
+                update.message.message_id = 42
+
+                context = MagicMock()
+                context.bot_data = {"bot_id": 111111, "bot_username": "evelyn_bot"}
+
+                await handlers_group.handle_group_message(update, context)
+
+                mock_autumn.assert_not_called()
+                mock_gemini.assert_not_called()
+
+                buffered = storage.load_shared_messages()
+                self.assertEqual(len(buffered), 1)
+                self.assertEqual(buffered[0]["speaker"], "Jason")
+                self.assertEqual(buffered[0]["role"], "member")
+                self.assertEqual(buffered[0]["chat_label"], "Group: Physics Gang")
+
+    async def test_owner_only_status_command_blocked_in_group(self) -> None:
+        with patch("core.handlers_dm.fetch_autumn_data", new_callable=AsyncMock) as mock_autumn:
+            update = MagicMock()
+            update.effective_chat.id = -100123456
+            update.effective_chat.type = "supergroup"
+            update.effective_user.id = 987654321
+            update.effective_user.is_bot = False
+            update.message.reply_text = AsyncMock()
+
+            context = MagicMock()
+            await handlers_dm.status_command(update, context)
+
+            mock_autumn.assert_not_called()
+            update.message.reply_text.assert_awaited_once_with("that one only works in private chat")
+
+    def test_trigger_rules_mention_name_reply_followup_and_chime_in(self) -> None:
+        rt = {"last_reply_mono": 0.0, "last_target_user_id": None, "consecutive_followups": 0}
+        # Mention triggers
+        trig, chime = handlers_group.decide_group_trigger(
+            text="hey @evelyn_bot thoughts?",
+            sender_id=999,
+            bot_id=111,
+            bot_username="evelyn_bot",
+            reply_to_user_id=None,
+            runtime=rt,
+            now_mono=1000.0,
+        )
+        self.assertEqual((trig, chime), ("mention", False))
+
+        # Name call triggers
+        trig, chime = handlers_group.decide_group_trigger(
+            text="wait evie what do you think",
+            sender_id=999,
+            bot_id=111,
+            bot_username="evelyn_bot",
+            reply_to_user_id=None,
+            runtime=rt,
+            now_mono=1000.0,
+        )
+        self.assertEqual((trig, chime), ("name", False))
+
+        # Organic chime-in triggers when cooldown met, >=4 words, and rng roll < chance
+        fixed_rng = random.Random()
+        fixed_rng.random = lambda: 0.01  # below 0.08
+        trig, chime = handlers_group.decide_group_trigger(
+            text="this rain in KL is actually insane today",
+            sender_id=999,
+            bot_id=111,
+            bot_username="evelyn_bot",
+            reply_to_user_id=None,
+            runtime=rt,
+            now_mono=2000.0,
+            rng=fixed_rng,
+            can_chime_quota=True,
+        )
+        self.assertEqual((trig, chime), ("chime_in", True))
+
+        # Organic chime-in blocked when message too short (<4 words)
+        trig, chime = handlers_group.decide_group_trigger(
+            text="haha nice",
+            sender_id=999,
+            bot_id=111,
+            bot_username="evelyn_bot",
+            reply_to_user_id=None,
+            runtime=rt,
+            now_mono=2000.0,
+            rng=fixed_rng,
+            can_chime_quota=True,
+        )
+        self.assertEqual((trig, chime), (None, False))
+
+
+class TestLegacyMigration(unittest.TestCase):
+    def test_migrates_legacy_files_without_overwriting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "evelyn_memory.json").write_text("[]", encoding="utf-8")
+            (base / "evelyn_state.json").write_text('{"last_anchor_dates": {}}', encoding="utf-8")
+            with (
+                patch.object(config, "BASE_DIR", base),
+                patch.object(config, "DATA_DIR", base / "data"),
+                patch.object(config, "CHATS_DIR", base / "data" / "chats"),
+                patch.object(config, "TASKS_FILE", base / "data" / "daily_tasks.json"),
+                patch.object(config, "REMINDERS_FILE", base / "data" / "reminders.json"),
+                patch.object(config, "STATE_FILE", base / "data" / "state.json"),
+                patch.object(config, "LEGACY_HISTORY_FILE", base / "evelyn_memory.json"),
+                patch.object(config, "LEGACY_TASKS_FILE", base / "evelyn_daily_tasks.json"),
+                patch.object(config, "LEGACY_REMINDERS_FILE", base / "evelyn_reminders.json"),
+                patch.object(config, "LEGACY_STATE_FILE", base / "evelyn_state.json"),
+            ):
+                migrated = storage.migrate_legacy_files()
+                self.assertEqual(len(migrated), 2)
+                self.assertTrue((base / "data" / "chats" / f"dm_{config.OWNER_USER_ID}.json").exists())
+                self.assertTrue((base / "data" / "state.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
