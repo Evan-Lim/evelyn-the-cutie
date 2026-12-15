@@ -192,6 +192,7 @@ def upsert_user(
     *,
     first_name: str = "",
     username: str = "",
+    is_bot: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     users = load_users()
@@ -201,7 +202,12 @@ def upsert_user(
 
     clean_first = (first_name or "").strip()
     clean_username = (username or "").lstrip("@").strip()
-    role = "owner" if user_id == config.OWNER_USER_ID else "member"
+    if user_id == config.OWNER_USER_ID:
+        role = "owner"
+    elif is_bot:
+        role = "bot"
+    else:
+        role = "member"
 
     # Preserve custom display_name / alias if Owner already set one
     custom_alias = bool(existing.get("custom_alias"))

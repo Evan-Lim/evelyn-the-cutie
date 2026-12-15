@@ -79,6 +79,11 @@ GROUP_CHIME_IN_CHANCE: float = float(os.getenv("GROUP_CHIME_IN_CHANCE", "0.08"))
 GROUP_CHIME_IN_COOLDOWN_MINUTES: int = int(os.getenv("GROUP_CHIME_IN_COOLDOWN_MINUTES", "10"))
 GROUP_CHIME_IN_MIN_WORDS: int = 4
 
+# Bot-to-Bot Anti-Runaway Guardrails (Group Chats)
+GROUP_MAX_BOT_EXCHANGE_TURNS: int = 2         # Max consecutive replies to bots without a human in between
+GROUP_BOT_REPLY_COOLDOWN_SECONDS: float = 30.0 # Min seconds between replies to other bots
+GROUP_BOT_MAX_REPLIES_PER_HOUR: int = 6       # Hard hourly cap on replies to other bots per group
+
 # Storage Paths
 DATA_DIR: Path = BASE_DIR / "data"
 CHATS_DIR: Path = DATA_DIR / "chats"
