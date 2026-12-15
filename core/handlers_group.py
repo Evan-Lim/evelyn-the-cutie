@@ -341,9 +341,10 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         if is_chime_in:
             trigger_note = (
                 f"[CURRENT CHAT: {chat_label} | KL time: {kl_time_str}]\n{rp_hint}{known_chats_block}\n"
-                f"[Latest message is from {speaker_name}. Join the conversation naturally like a real friend "
-                "hanging out in the group (1 to 2 short snappy texts). Only output strictly SKIP if the message "
-                f"is a dead-end with nothing natural to add.]{bot_wrap_hint}"
+                f"[Latest message is from {speaker_name}. Join the conversation naturally like a sweet friend "
+                "hanging out in the group (choose 1 to 5 texts using || depending on how much there is to say or how excited you are). "
+                "Only output strictly SKIP if the message is a dead-end with nothing natural to add.]"
+                f"{bot_wrap_hint}"
             )
         else:
             trigger_note = (
@@ -567,8 +568,9 @@ async def handle_bridged_bot_message(
         )
         trigger_note = (
             f"[CURRENT CHAT: {chat_label} | KL time: {kl_time_str}]\n{rp_hint}\n"
-            f"[Latest message is from peer bot {speaker_name} in the group. Chat back naturally and playfully "
-            "in 1 to 2 short texts, or output strictly SKIP if there is nothing natural to add.]"
+            f"[Latest message is from peer bot {speaker_name} in the group. Chat back naturally, warmly, and playfully "
+            "(vary naturally from 1 text up to a few bubbles using || if excited or explaining something), "
+            "or output strictly SKIP if there is nothing natural to add.]"
             f"{bot_wrap_hint}"
         )
 
