@@ -176,12 +176,13 @@ async def random_progress_check(context: ContextTypes.DEFAULT_TYPE) -> None:
         snapshot = build_context_snapshot(data)
         decision_prompt = (
             f"[SPONTANEOUS CHECK-IN at {time_label}]\n"
-            "Decide whether to send Evan a short, natural girlfriend text right now matching the time of day "
-            "(motivated and sunny in the morning, playful/excited in the afternoon, cozy/sleepy late at night).\n"
+            "Decide whether to send Evan a warm, thoughtful, engaging message right now matching the time of day "
+            "(motivated and sunny in the morning, warm and intellectually curious in the afternoon, soft and cozy late at night). "
+            "Share a genuine interesting thought, book/science/coding reflection, or sweet check-in along with a curious question.\n"
             "RULES:\n"
             "- Never nag, scold, or bring up tutorials.\n"
             "- If texting feels repetitive or poorly timed right now, reply strictly: SKIP\n"
-            "- Otherwise write ONLY 1 to 2 short texts (separated by || if 2 bubbles)."
+            "- Otherwise write 2 to 3 natural bubbles separated by ||."
         )
 
         try:
