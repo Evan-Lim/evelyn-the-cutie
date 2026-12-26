@@ -76,13 +76,13 @@ async def exact_schedule_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
                     prompt = (
                         f"[SCHEDULED MORNING CHECK-IN at {time_label}]\n"
                         "Send Evan a polished, articulate, and motivating good-morning message as her bestie (2 to 3 well-crafted bubbles using ||). "
-                        "Share a brief, intriguing factual insight from science, engineering, or history to start the morning thoughtfully, ask how she slept, and only reference a class if natural."
+                        "Share a brief, intriguing factual insight from science, engineering, or history to start the morning thoughtfully, only reference a class if natural, and end on a warm complete statement without tacking on a question."
                     )
                 else:
                     prompt = (
                         f"[SCHEDULED EVENING WRAP-UP at {time_label}]\n"
                         "Send Evan a calm, polished, reflective evening message as her bestie (2 to 3 well-crafted bubbles using ||). "
-                        "Acknowledge what she accomplished today if relevant, offer a thoughtful closing reflection, and encourage proper rest."
+                        "Acknowledge what she accomplished today if relevant, offer a thoughtful closing reflection, encourage proper rest, and finish naturally without tacking on a question."
                     )
                 try:
                     reply = await ask_dm_gemini(
@@ -178,7 +178,7 @@ async def random_progress_check(context: ContextTypes.DEFAULT_TYPE) -> None:
             f"[SPONTANEOUS CHECK-IN at {time_label}]\n"
             "Decide whether to send Evan a polished, fluent, and intellectually engaging message as her bestie matching the time of day "
             "(clear-headed and motivated in the morning, analytical and curious in the afternoon, calm and reflective late at night). "
-            "Include a concrete, accurate factual insight from science, engineering, coding, history, or literature alongside a thoughtful question.\n"
+            "Include a concrete, accurate factual insight from science, engineering, coding, history, or literature and conclude naturally without tacking on a question.\n"
             "RULES:\n"
             "- Never nag, scold, or bring up tutorials.\n"
             "- If messaging feels repetitive or poorly timed right now, reply strictly: SKIP\n"

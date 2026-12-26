@@ -17,19 +17,20 @@ from core.roleplay import RoleplayTracker
 
 
 class TestCleanReplyAndBubbles(unittest.TestCase):
-    def test_strips_emojis_dashes_semicolons_and_markdown(self) -> None:
-        raw = "Hey cutie~ 😊🔥 — I **really** think we can do this!!; it is totally fine – trust me! ✨"
+    def test_strips_emojis_dashes_semicolons_colons_and_markdown(self) -> None:
+        raw = "Notice this: **really** great 😊🔥 — we can do this; trust me – meet at 8:30 PM or see https://example.com -- okay!"
         cleaned = llm.clean_reply(raw)
         self.assertNotIn("😊", cleaned)
         self.assertNotIn("🔥", cleaned)
-        self.assertNotIn("✨", cleaned)
         self.assertNotIn("\u2014", cleaned)
         self.assertNotIn("\u2013", cleaned)
+        self.assertNotIn("--", cleaned)
         self.assertNotIn(";", cleaned)
         self.assertNotIn("**", cleaned)
-        self.assertIn("Hey cutie~", cleaned)
-        self.assertIn("!!", cleaned)
-        self.assertIn("really", cleaned)
+        self.assertIn("Notice this, really", cleaned)
+        # Clock times and URLs keep their colons intact
+        self.assertIn("8:30 PM", cleaned)
+        self.assertIn("https://example.com", cleaned)
 
     def test_preserves_schedule_newlines_strips_headers(self) -> None:
         raw = "## Afternoon Plan\n2:00 PM - 3:00 PM: circuits review\n3:00 PM - 3:30 PM: break"
@@ -71,7 +72,8 @@ class TestPronounsAndPersonaPrompts(unittest.TestCase):
         self.assertIn("Poetic Grace", prompts.CORE_HUMAN_RULES)
         self.assertIn("never shows off", prompts.CORE_HUMAN_RULES)
         self.assertIn("factual depth", prompts.CORE_HUMAN_RULES)
-        self.assertIn("follow-up questions", prompts.CORE_HUMAN_RULES)
+        self.assertIn("No Tacked-On Ending Questions", prompts.CORE_HUMAN_RULES)
+        self.assertIn("Never use colons in prose", prompts.CORE_HUMAN_RULES)
         self.assertIn("Roleplay rule", prompts.CORE_HUMAN_RULES)
         self.assertIn("go by Evie", prompts.CORE_HUMAN_RULES)
         self.assertIn("closest bestie", prompts.DM_SYSTEM_PROMPT)

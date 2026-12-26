@@ -60,7 +60,7 @@ class LLMReply(str):
 def gemini_fallback_notice(model_name: str | None = None) -> str:
     """Short formal notice sent before the main message ONLY when Evelyn fell back to Gemini."""
     model = (model_name or config.GEMINI_MODEL or "Gemini").strip()
-    return f"Note: Fell back to Gemini ({model}) for this reply."
+    return f"Fell back to Gemini ({model}) for this reply."
 
 
 def get_client() -> genai.Client:
@@ -110,20 +110,24 @@ def strip_snapshot_block(text: str) -> str:
 
 
 def clean_reply(text: str) -> str:
-    """Enforces zero emojis, zero em/en-dashes, zero semicolons, and no markdown formatting."""
+    """Enforces zero emojis, zero em/en-dashes, zero semicolons, zero prose colons, and no markdown formatting."""
     if not text:
         return ""
     cleaned = EMOJI_PATTERN.sub("", text)
-    # Replace em-dash and en-dash cleanly with comma
-    cleaned = re.sub(r"[ \t]*[\u2014\u2013][ \t]*", ", ", cleaned)
+    # Replace em-dash, en-dash, and double-hyphen dash substitutes cleanly with comma
+    cleaned = re.sub(r"[ \t]*(?:[\u2014\u2013]|--)[ \t]*", ", ", cleaned)
     # Replace semicolons (ASCII and full-width) cleanly
     cleaned = cleaned.replace(";", ",").replace("\uff1b", "，")
+    # Replace prose colons (keeping clock times like 8:00, ratios like 16:9, and URLs like https://)
+    cleaned = cleaned.replace("\uff1a", "，")
+    cleaned = re.sub(r"(?<!\d):[ \t]*(?=\r?\n|$)", ".", cleaned)
+    cleaned = re.sub(r"(?<!\d):(?!(?:\d|//))[ \t]*", ", ", cleaned)
     # Strip markdown bold/italic wrappers and heading markers while keeping plain line breaks
     cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
     cleaned = re.sub(r"__(.+?)__", r"\1", cleaned)
     cleaned = re.sub(r"\*([^\s*][^*]*?[^\s*])\*", r"(\1)", cleaned)
     cleaned = re.sub(r"(?m)^[ \t]*#{1,6}[ \t]+", "", cleaned)
-    # Clean accidental double punctuation from dash replacement
+    # Clean accidental double punctuation from dash/colon replacement
     cleaned = re.sub(r",\s*,+", ", ", cleaned)
     cleaned = re.sub(r"([.!?])\s*,+", r"\1", cleaned)
     # Strip any accidentally echoed internal bracket tags
