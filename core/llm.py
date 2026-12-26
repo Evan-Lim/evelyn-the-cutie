@@ -35,6 +35,34 @@ class QuotaExceededError(RuntimeError):
     """Raised when the daily Gemini quota ceiling has been reached."""
 
 
+class LLMReply(str):
+    """String subclass carrying provider/fallback metadata while staying 100% str-compatible."""
+
+    used_gemini_fallback: bool
+    provider: str
+    model: str
+
+    def __new__(
+        cls,
+        text: str,
+        *,
+        used_gemini_fallback: bool = False,
+        provider: str = "",
+        model: str = "",
+    ) -> "LLMReply":
+        obj = super().__new__(cls, text)
+        obj.used_gemini_fallback = used_gemini_fallback
+        obj.provider = provider
+        obj.model = model
+        return obj
+
+
+def gemini_fallback_notice(model_name: str | None = None) -> str:
+    """Short formal notice sent before the main message ONLY when Evelyn fell back to Gemini."""
+    model = (model_name or config.GEMINI_MODEL or "Gemini").strip()
+    return f"Note: Fell back to Gemini ({model}) for this reply."
+
+
 def get_client() -> genai.Client:
     global _CLIENT
     if _CLIENT is None:
@@ -379,11 +407,33 @@ async def send_bubbles(
     *,
     reply_to_message_id: int | None = None,
     max_bubbles: int | None = None,
+    used_gemini_fallback: bool | None = None,
+    fallback_model: str | None = None,
 ) -> str:
-    """Sends 1..max_bubbles natural Telegram messages with typing pauses between bubbles."""
+    """Sends 1..max_bubbles natural Telegram messages with typing pauses between bubbles.
+
+    When ``used_gemini_fallback`` is True (or carried on an LLMReply), sends a brief
+    fallback notice message right before the first main bubble without including it
+    in the returned text (so chat history stays clean).
+    """
     bubbles = split_bubbles(text, max_bubbles=max_bubbles)
     if not bubbles:
         return ""
+
+    fell_back = (
+        used_gemini_fallback
+        if used_gemini_fallback is not None
+        else bool(getattr(text, "used_gemini_fallback", False))
+    )
+    if fell_back:
+        notice_model = fallback_model or getattr(text, "model", "") or config.GEMINI_MODEL
+        notice_kwargs: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": gemini_fallback_notice(notice_model),
+        }
+        if reply_to_message_id is not None:
+            notice_kwargs["reply_to_message_id"] = reply_to_message_id
+        await bot.send_message(**notice_kwargs)
 
     for idx, bubble in enumerate(bubbles):
         if idx > 0:
@@ -396,7 +446,7 @@ async def send_bubbles(
         for start in range(0, len(bubble), 4000):
             chunk = bubble[start : start + 4000]
             kwargs: dict[str, Any] = {"chat_id": chat_id, "text": chunk}
-            if idx == 0 and start == 0 and reply_to_message_id is not None:
+            if not fell_back and idx == 0 and start == 0 and reply_to_message_id is not None:
                 kwargs["reply_to_message_id"] = reply_to_message_id
             await bot.send_message(**kwargs)
 
@@ -628,23 +678,13 @@ def _call_openai_chat_sync(
     return str(content or "").strip()
 
 
-def _generate_chat_reply_sync(
+def _call_gemini_chat_sync(
     *,
     system_instruction: str,
     prior_history: list[types.Content],
     current_prompt: str,
-    temperature: float = 0.85,
-    reasoning_effort: str | None = None,
+    temperature: float = 0.70,
 ) -> str:
-    if config.LLM_PROVIDER == "openai":
-        msgs = build_openai_messages(system_instruction, prior_history, current_prompt)
-        return _call_openai_chat_sync(
-            msgs,
-            temperature=temperature,
-            json_mode=False,
-            reasoning_effort=reasoning_effort,
-        )
-
     client = get_client()
     chat = client.chats.create(
         model=config.GEMINI_MODEL,
@@ -656,6 +696,67 @@ def _generate_chat_reply_sync(
     )
     response = chat.send_message(current_prompt)
     return (response.text or "").strip()
+
+
+def _generate_chat_reply_sync(
+    *,
+    system_instruction: str,
+    prior_history: list[types.Content],
+    current_prompt: str,
+    temperature: float = 0.70,
+    reasoning_effort: str | None = None,
+) -> LLMReply:
+    if config.LLM_PROVIDER == "openai":
+        msgs = build_openai_messages(system_instruction, prior_history, current_prompt)
+        try:
+            text = _call_openai_chat_sync(
+                msgs,
+                temperature=temperature,
+                json_mode=False,
+                reasoning_effort=reasoning_effort,
+            )
+            if text:
+                return LLMReply(
+                    text,
+                    used_gemini_fallback=False,
+                    provider="openai",
+                    model=config.LLM_MODEL,
+                )
+            raise RuntimeError("Primary OpenAI-compatible provider returned empty content")
+        except Exception as exc:
+            if not config.GEMINI_API_KEY:
+                raise
+            logger.warning(
+                "Primary OpenAI model (%s) failed (%s); falling back to Gemini (%s)",
+                config.LLM_MODEL,
+                exc,
+                config.GEMINI_MODEL,
+            )
+            fallback_text = _call_gemini_chat_sync(
+                system_instruction=system_instruction,
+                prior_history=prior_history,
+                current_prompt=current_prompt,
+                temperature=temperature,
+            )
+            return LLMReply(
+                fallback_text,
+                used_gemini_fallback=True,
+                provider="gemini",
+                model=config.GEMINI_MODEL,
+            )
+
+    text = _call_gemini_chat_sync(
+        system_instruction=system_instruction,
+        prior_history=prior_history,
+        current_prompt=current_prompt,
+        temperature=temperature,
+    )
+    return LLMReply(
+        text,
+        used_gemini_fallback=False,
+        provider="gemini",
+        model=config.GEMINI_MODEL,
+    )
 
 
 # ==============================================================================
@@ -705,7 +806,7 @@ def _ask_dm_gemini_sync(
         system_instruction="\n\n".join(sys_parts),
         prior_history=prior_history,
         current_prompt=current_prompt,
-        temperature=0.65,
+        temperature=0.70,
         reasoning_effort=reasoning_effort,
     )
 
@@ -779,7 +880,7 @@ def _ask_group_gemini_sync(
         system_instruction=sys_instruction,
         prior_history=prior_history,
         current_prompt=current_prompt,
-        temperature=0.65,
+        temperature=0.70,
         reasoning_effort=reasoning_effort,
     )
 

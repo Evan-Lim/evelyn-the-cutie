@@ -407,6 +407,8 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         if not routed:
             return
 
+        fell_back = bool(getattr(reply, "used_gemini_fallback", False))
+        fallback_model = getattr(reply, "model", "") or None
         sent_any_in_current_group = False
         for target_chat_id, target_type, target_label, segment_text in routed:
             if clean_reply(segment_text).upper() == "SKIP":
@@ -422,6 +424,8 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
                     target_chat_id,
                     segment_text,
                     reply_to_message_id=reply_to_msg_id,
+                    used_gemini_fallback=fell_back,
+                    fallback_model=fallback_model,
                 )
             except Exception as send_exc:
                 logger.warning(
@@ -622,18 +626,28 @@ async def handle_bridged_bot_message(
         if clean_reply(segment_text).upper() == "SKIP":
             return False
 
+        fell_back = bool(getattr(reply, "used_gemini_fallback", False))
+        fallback_model = getattr(reply, "model", "") or None
         try:
             sent_text = await send_bubbles(
                 bot,
                 chat_id,
                 segment_text,
                 reply_to_message_id=reply_msg_id,
+                used_gemini_fallback=fell_back,
+                fallback_model=fallback_model,
             )
         except Exception as send_exc:
             # Retry without reply_to_message_id if message_id was invalid/deleted
             if reply_msg_id is not None:
                 try:
-                    sent_text = await send_bubbles(bot, chat_id, segment_text)
+                    sent_text = await send_bubbles(
+                        bot,
+                        chat_id,
+                        segment_text,
+                        used_gemini_fallback=fell_back,
+                        fallback_model=fallback_model,
+                    )
                 except Exception as retry_exc:
                     logger.warning("Failed sending bridged reply to %s: %s", chat_id, retry_exc)
                     return False

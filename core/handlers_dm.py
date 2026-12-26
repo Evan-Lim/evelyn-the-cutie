@@ -199,6 +199,8 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
                 background_context=f"{rp_hint}{routing_ctx}\n{snapshot}",
                 reasoning_effort=reasoning_effort,
             )
+            fell_back = bool(getattr(reply, "used_gemini_fallback", False))
+            fallback_model = getattr(reply, "model", "") or None
             routed = parse_routed_messages(
                 reply,
                 default_chat_id=chat.id,
@@ -209,6 +211,7 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             )
             # Fallback: if Evan explicitly named a target group and the model forgot the [[SEND:...]] tag,
             # automatically deliver Evelyn's reply to that target group and send a quick DM confirmation.
+            auto_confirm_dm = False
             if explicit_target is not None and routed and all(r[0] == chat.id for r in routed):
                 t_cid, t_type, t_label = explicit_target
                 combined_body = "\n".join(r[3] for r in routed).strip()
@@ -216,9 +219,17 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
                     (t_cid, t_type, t_label, combined_body),
                     (chat.id, "dm", "DM", f"I have delivered your message to {t_label.removeprefix('Group: ')}."),
                 ]
-            for target_chat_id, target_type, target_label, segment_text in routed:
+                auto_confirm_dm = True
+            for seg_idx, (target_chat_id, target_type, target_label, segment_text) in enumerate(routed):
+                show_fallback = fell_back and not (auto_confirm_dm and seg_idx == len(routed) - 1)
                 try:
-                    sent_text = await send_bubbles(context.bot, target_chat_id, segment_text)
+                    sent_text = await send_bubbles(
+                        context.bot,
+                        target_chat_id,
+                        segment_text,
+                        used_gemini_fallback=show_fallback,
+                        fallback_model=fallback_model,
+                    )
                 except Exception as send_exc:
                     logger.warning(
                         "Failed sending routed message to %s (%s): %s",

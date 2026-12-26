@@ -67,7 +67,9 @@ class TestPronounsAndPersonaPrompts(unittest.TestCase):
         self.assertIn("reading books", prompts.CORE_HUMAN_RULES)
         self.assertIn("coding a lot", prompts.CORE_HUMAN_RULES)
         self.assertIn("2 to 4", prompts.CORE_HUMAN_RULES)
-        self.assertIn("formal English", prompts.CORE_HUMAN_RULES)
+        self.assertIn("formal C2-level English", prompts.CORE_HUMAN_RULES)
+        self.assertIn("Poetic Grace", prompts.CORE_HUMAN_RULES)
+        self.assertIn("never shows off", prompts.CORE_HUMAN_RULES)
         self.assertIn("factual depth", prompts.CORE_HUMAN_RULES)
         self.assertIn("follow-up questions", prompts.CORE_HUMAN_RULES)
         self.assertIn("Roleplay rule", prompts.CORE_HUMAN_RULES)
@@ -697,6 +699,64 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         self.assertTrue(llm.should_think_longer("why does thermal noise equal kTB in circuits?"))
         self.assertTrue(llm.should_think_longer("derive the Laplace transform of sin(wt)"))
         self.assertTrue(llm.should_think_longer("仔细想想为什么量子纠缠不能超光速传信息？"))
+
+    def test_gemini_fallback_sets_flag_and_sends_notice_only_on_fallback(self) -> None:
+        # 1) Primary OpenAI succeeds -> used_gemini_fallback is False, send_bubbles sends ONLY main message
+        with (
+            patch.object(config, "LLM_PROVIDER", "openai"),
+            patch.object(config, "LLM_MODEL", "gpt-6.2-sol"),
+            patch.object(config, "GEMINI_API_KEY", "test-gemini-key"),
+            patch.object(config, "GEMINI_MODEL", "gemini-3.5-flash-lite"),
+            patch("core.llm._call_openai_chat_sync", return_value="Primary polished reply."),
+            patch("core.llm._call_gemini_chat_sync") as mock_gem,
+        ):
+            primary = llm._generate_chat_reply_sync(
+                system_instruction="SYS",
+                prior_history=[],
+                current_prompt="hello",
+            )
+            self.assertEqual(primary, "Primary polished reply.")
+            self.assertFalse(primary.used_gemini_fallback)
+            mock_gem.assert_not_called()
+
+        bot_primary = MagicMock()
+        bot_primary.send_message = AsyncMock()
+        bot_primary.send_chat_action = AsyncMock()
+        sent_p = asyncio.run(llm.send_bubbles(bot_primary, 123, primary))
+        self.assertEqual(sent_p, "Primary polished reply.")
+        self.assertEqual(bot_primary.send_message.await_count, 1)
+        self.assertEqual(bot_primary.send_message.await_args_list[0].kwargs["text"], "Primary polished reply.")
+
+        # 2) Primary OpenAI fails -> falls back to Gemini -> used_gemini_fallback is True -> sends notice BEFORE main message
+        with (
+            patch.object(config, "LLM_PROVIDER", "openai"),
+            patch.object(config, "LLM_MODEL", "gpt-6.2-sol"),
+            patch.object(config, "GEMINI_API_KEY", "test-gemini-key"),
+            patch.object(config, "GEMINI_MODEL", "gemini-3.5-flash-lite"),
+            patch("core.llm._call_openai_chat_sync", side_effect=RuntimeError("503 upstream error")),
+            patch("core.llm._call_gemini_chat_sync", return_value="Fallback Gemini reply.") as mock_gem,
+        ):
+            fallback = llm._generate_chat_reply_sync(
+                system_instruction="SYS",
+                prior_history=[],
+                current_prompt="hello",
+            )
+            self.assertEqual(fallback, "Fallback Gemini reply.")
+            self.assertTrue(fallback.used_gemini_fallback)
+            mock_gem.assert_called_once()
+
+        bot_fb = MagicMock()
+        bot_fb.send_message = AsyncMock()
+        bot_fb.send_chat_action = AsyncMock()
+        sent_fb = asyncio.run(llm.send_bubbles(bot_fb, 123, fallback, reply_to_message_id=99))
+        self.assertEqual(sent_fb, "Fallback Gemini reply.")
+        self.assertEqual(bot_fb.send_message.await_count, 2)
+        first_msg = bot_fb.send_message.await_args_list[0].kwargs
+        second_msg = bot_fb.send_message.await_args_list[1].kwargs
+        self.assertIn("Fell back to Gemini", first_msg["text"])
+        self.assertEqual(first_msg.get("reply_to_message_id"), 99)
+        self.assertEqual(second_msg["text"], "Fallback Gemini reply.")
+        self.assertNotIn("reply_to_message_id", second_msg)
 
 
 class TestLegacyMigration(unittest.TestCase):
