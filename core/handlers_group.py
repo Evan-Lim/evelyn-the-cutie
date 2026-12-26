@@ -341,8 +341,8 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         if is_chime_in:
             trigger_note = (
                 f"[CURRENT CHAT: {chat_label} | KL time: {kl_time_str}]\n{rp_hint}{known_chats_block}\n"
-                f"[Latest message is from {speaker_name}. Join the conversation naturally like a sweet friend "
-                "hanging out in the group (choose 1 to 5 texts using || depending on how much there is to say or how excited you are). "
+                f"[Latest message is from {speaker_name}. Join the conversation naturally like a warm, thoughtful friend "
+                "hanging out in the group (vary freely from 1 concise bubble up to 5 rich bubbles using || if there is an interesting idea to unpack or discuss). "
                 "Only output strictly SKIP if the message is a dead-end with nothing natural to add.]"
                 f"{bot_wrap_hint}"
             )

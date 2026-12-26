@@ -564,7 +564,7 @@ def _call_openai_chat_sync(
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
 
-    with httpx.Client(timeout=45.0) as http:
+    with httpx.Client(timeout=60.0) as http:
         resp = http.post(url, headers=headers, json=payload)
         if json_mode and resp.status_code == 400:
             # Fallback for relays/models that reject response_format
@@ -655,7 +655,7 @@ def _ask_dm_gemini_sync(
         system_instruction="\n\n".join(sys_parts),
         prior_history=prior_history,
         current_prompt=current_prompt,
-        temperature=0.9,
+        temperature=0.85,
     )
 
 
@@ -725,7 +725,7 @@ def _ask_group_gemini_sync(
         system_instruction=sys_instruction,
         prior_history=prior_history,
         current_prompt=current_prompt,
-        temperature=0.9,
+        temperature=0.85,
     )
 
 

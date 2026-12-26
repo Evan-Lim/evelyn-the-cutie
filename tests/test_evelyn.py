@@ -67,6 +67,7 @@ class TestPronounsAndPersonaPrompts(unittest.TestCase):
         self.assertIn("reading books", prompts.CORE_HUMAN_RULES)
         self.assertIn("coding a lot", prompts.CORE_HUMAN_RULES)
         self.assertIn("1 to 5 bubbles", prompts.CORE_HUMAN_RULES)
+        self.assertIn("Thought-Provoking", prompts.CORE_HUMAN_RULES)
         self.assertIn("Roleplay rule", prompts.CORE_HUMAN_RULES)
         self.assertIn("go by Evie", prompts.CORE_HUMAN_RULES)
         self.assertIn("adorable, bright girl", prompts.DM_SYSTEM_PROMPT)
