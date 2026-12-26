@@ -253,7 +253,7 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
                 )
             else:
                 await message.reply_text(
-                    "my brain hit a quick hiccup talking to Gemini, try sending that again in a sec"
+                    "my brain hit a quick hiccup, try sending that again in a sec"
                 )
 
 
@@ -495,7 +495,7 @@ async def quota_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     st = quota_manager.get_status()
     text = (
-        f"Gemini Quota Status ({st['date_pt']} PT)\n"
+        f"API Quota Status ({st['date_pt']} PT, model: {config.ACTIVE_MODEL})\n"
         f"Total used: {st['total_used']} / {st['daily_limit']} RPD ({st['remaining_total']} remaining)\n"
         f"Owner DM: {st['dm_used']} calls\n"
         f"Groups: {st['group_used']} calls (group cap {st['group_daily_cap']}, {st['group_remaining']} left before Owner reserve)\n"

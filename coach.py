@@ -105,7 +105,9 @@ async def post_shutdown(app: Application) -> None:
 def build_application() -> Application:
     if not config.TELEGRAM_TOKEN:
         raise RuntimeError("TELEGRAM_TOKEN is missing. Check your .env file.")
-    if not config.GEMINI_API_KEY:
+    if config.LLM_PROVIDER == "openai" and not config.LLM_API_KEY:
+        raise RuntimeError("LLM_API_KEY is missing for LLM_PROVIDER=openai. Check your .env file.")
+    if config.LLM_PROVIDER != "openai" and not config.GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is missing. Check your .env file.")
 
     migrate_legacy_files()
@@ -168,8 +170,9 @@ def build_application() -> Application:
 def main() -> None:
     app = build_application()
     logger.info(
-        "Evelyn is awake (model=%s, owner=%s, group_chime_in=%s). Press Ctrl+C to stop.",
-        config.GEMINI_MODEL,
+        "Evelyn is awake (provider=%s, model=%s, owner=%s, group_chime_in=%s). Press Ctrl+C to stop.",
+        config.LLM_PROVIDER,
+        config.ACTIVE_MODEL,
         config.OWNER_USER_ID,
         config.GROUP_CHIME_IN_ENABLED,
     )

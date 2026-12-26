@@ -12,6 +12,7 @@ from typing import Any
 
 from google import genai
 from google.genai import types
+import httpx
 
 from core import config
 from core.prompts import DM_SYSTEM_PROMPT, GROUP_SYSTEM_PROMPT
@@ -510,7 +511,106 @@ def _split_history_and_prompt(
 
 
 # ==============================================================================
-# OWNER DM GEMINI CALLS (ACTIVE DM THREAD + RECENT GROUP MEMORY + PRIVATE CONTEXT)
+# PROVIDER DISPATCH (OPENAI-COMPATIBLE CHAT COMPLETIONS OR GEMINI)
+# ==============================================================================
+def build_openai_messages(
+    system_instruction: str,
+    prior_history: list[types.Content],
+    current_prompt: str,
+) -> list[dict[str, str]]:
+    """Converts internal system instruction + alternating history into OpenAI messages."""
+    msgs: list[dict[str, str]] = []
+    if system_instruction:
+        msgs.append({"role": "system", "content": system_instruction})
+
+    for item in prior_history:
+        text = "".join((p.text or "") for p in (item.parts or [])).strip()
+        if not text:
+            continue
+        role = "assistant" if item.role == "model" else "user"
+        if msgs and msgs[-1]["role"] == role:
+            msgs[-1]["content"] += "\n" + text
+        else:
+            msgs.append({"role": role, "content": text})
+
+    if current_prompt.strip():
+        if msgs and msgs[-1]["role"] == "user":
+            msgs[-1]["content"] += "\n\n" + current_prompt.strip()
+        else:
+            msgs.append({"role": "user", "content": current_prompt.strip()})
+
+    return msgs
+
+
+def _call_openai_chat_sync(
+    messages: list[dict[str, str]],
+    *,
+    temperature: float = 0.9,
+    json_mode: bool = False,
+) -> str:
+    if not config.LLM_API_KEY:
+        raise RuntimeError("LLM_API_KEY is not configured in environment or .env")
+    url = f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {config.LLM_API_KEY}",
+        "Content-Type": "application/json",
+        "User-Agent": "EvelynBot/1.0",
+    }
+    payload: dict[str, Any] = {
+        "model": config.LLM_MODEL,
+        "messages": messages,
+        "temperature": temperature,
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+
+    with httpx.Client(timeout=45.0) as http:
+        resp = http.post(url, headers=headers, json=payload)
+        if json_mode and resp.status_code == 400:
+            # Fallback for relays/models that reject response_format
+            payload.pop("response_format", None)
+            resp = http.post(url, headers=headers, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    msg = choices[0].get("message") or {}
+    content = msg.get("content")
+    if isinstance(content, list):
+        return "".join(
+            str(part.get("text", "")) for part in content if isinstance(part, dict)
+        ).strip()
+    return str(content or "").strip()
+
+
+def _generate_chat_reply_sync(
+    *,
+    system_instruction: str,
+    prior_history: list[types.Content],
+    current_prompt: str,
+    temperature: float = 0.9,
+) -> str:
+    if config.LLM_PROVIDER == "openai":
+        msgs = build_openai_messages(system_instruction, prior_history, current_prompt)
+        return _call_openai_chat_sync(msgs, temperature=temperature, json_mode=False)
+
+    client = get_client()
+    chat = client.chats.create(
+        model=config.GEMINI_MODEL,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=temperature,
+        ),
+        history=prior_history,
+    )
+    response = chat.send_message(current_prompt)
+    return (response.text or "").strip()
+
+
+# ==============================================================================
+# OWNER DM LLM CALLS (ACTIVE DM THREAD + RECENT GROUP MEMORY + PRIVATE CONTEXT)
 # ==============================================================================
 def _ask_dm_gemini_sync(
     prompt: str = "",
@@ -519,7 +619,6 @@ def _ask_dm_gemini_sync(
     current_chat_id: int | None = None,
     background_context: str = "",
 ) -> str:
-    client = get_client()
     stream = load_shared_messages() if messages is None else messages
     dm_cid = config.OWNER_USER_ID if current_chat_id is None else current_chat_id
 
@@ -552,16 +651,12 @@ def _ask_dm_gemini_sync(
             f"{background_context}"
         )
 
-    chat = client.chats.create(
-        model=config.GEMINI_MODEL,
-        config=types.GenerateContentConfig(
-            system_instruction="\n\n".join(sys_parts),
-            temperature=0.9,
-        ),
-        history=prior_history,
+    return _generate_chat_reply_sync(
+        system_instruction="\n\n".join(sys_parts),
+        prior_history=prior_history,
+        current_prompt=current_prompt,
+        temperature=0.9,
     )
-    response = chat.send_message(current_prompt)
-    return (response.text or "").strip()
 
 
 async def ask_dm_gemini(
@@ -575,7 +670,7 @@ async def ask_dm_gemini(
     manager = qm or quota_manager
     allowed = await manager.acquire("dm", wait_for_rpm=True)
     if not allowed:
-        raise QuotaExceededError("Daily Gemini quota reached for DM.")
+        raise QuotaExceededError("Daily API quota reached for DM.")
     return await asyncio.to_thread(
         _ask_dm_gemini_sync,
         prompt,
@@ -586,7 +681,7 @@ async def ask_dm_gemini(
 
 
 # ==============================================================================
-# GROUP GEMINI CALLS (SCOPED TO CURRENT GROUP + COMPACT DM CONTINUITY, ZERO AUTUMN DATA)
+# GROUP LLM CALLS (SCOPED TO CURRENT GROUP + COMPACT DM CONTINUITY, ZERO AUTUMN DATA)
 # ==============================================================================
 def _ask_group_gemini_sync(
     messages: list[dict[str, Any]],
@@ -595,7 +690,6 @@ def _ask_group_gemini_sync(
     participant_directory: str = "",
     trigger_note: str = "",
 ) -> str:
-    client = get_client()
     if current_chat_id is not None:
         group_only = [m for m in messages if m.get("chat_id") == current_chat_id]
         dm_memory = build_other_chats_memory(
@@ -627,16 +721,12 @@ def _ask_group_gemini_sync(
             f"{dm_memory}"
         )
 
-    chat = client.chats.create(
-        model=config.GEMINI_MODEL,
-        config=types.GenerateContentConfig(
-            system_instruction=sys_instruction,
-            temperature=0.9,
-        ),
-        history=prior_history,
+    return _generate_chat_reply_sync(
+        system_instruction=sys_instruction,
+        prior_history=prior_history,
+        current_prompt=current_prompt,
+        temperature=0.9,
     )
-    response = chat.send_message(current_prompt)
-    return (response.text or "").strip()
 
 
 async def ask_group_gemini(
@@ -694,13 +784,21 @@ def _extract_chat_updates_sync(user_message: str, now: datetime) -> None:
     )
 
     try:
-        client = get_client()
-        res = client.models.generate_content(
-            model=config.GEMINI_MODEL,
-            contents=extractor_prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        cleaned = (res.text or "{}").strip()
+        if config.LLM_PROVIDER == "openai":
+            raw_json = _call_openai_chat_sync(
+                [{"role": "user", "content": extractor_prompt}],
+                temperature=0.1,
+                json_mode=True,
+            )
+            cleaned = (raw_json or "{}").strip()
+        else:
+            client = get_client()
+            res = client.models.generate_content(
+                model=config.GEMINI_MODEL,
+                contents=extractor_prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            cleaned = (res.text or "{}").strip()
         cleaned = cleaned.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         parsed = json.loads(cleaned)
         if not isinstance(parsed, dict):

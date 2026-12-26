@@ -14,6 +14,13 @@ load_dotenv(BASE_DIR / ".env")
 
 # Credentials & Secrets (loaded from .env or process environment)
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
+LLM_API_KEY: str = os.getenv("LLM_API_KEY", "").strip()
+LLM_BASE_URL: str = os.getenv("LLM_BASE_URL", "https://hollowapi.cv/v1").strip().rstrip("/")
+LLM_MODEL: str = os.getenv("LLM_MODEL", "gpt-6.2-sol").strip() or "gpt-6.2-sol"
+LLM_PROVIDER: str = (
+    os.getenv("LLM_PROVIDER", "openai" if LLM_API_KEY else "gemini").strip().lower()
+    or "gemini"
+)
 TELEGRAM_TOKEN: str = os.getenv("TELEGRAM_TOKEN", "").strip()
 OWNER_USER_ID: int = int(os.getenv("OWNER_USER_ID", "5018698668").strip())
 
@@ -53,6 +60,7 @@ QUOTA_TIMEZONE = ZoneInfo("America/Los_Angeles")
 
 # Model & Conversation Windows
 GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+ACTIVE_MODEL: str = LLM_MODEL if LLM_PROVIDER == "openai" else GEMINI_MODEL
 MAX_DM_HISTORY_MESSAGES: int = 30
 MAX_GROUP_STORED_MESSAGES: int = 40
 MAX_GROUP_CONTEXT_MESSAGES: int = 28

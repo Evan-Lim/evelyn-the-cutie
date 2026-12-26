@@ -639,6 +639,45 @@ class TestBotBridgeWebhook(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(relayed)
 
 
+class TestOpenAICompatibleProvider(unittest.TestCase):
+    def test_build_openai_messages_maps_roles_and_merges_cleanly(self) -> None:
+        from google.genai import types
+
+        prior = [
+            types.Content(role="user", parts=[types.Part.from_text(text="hi")]),
+            types.Content(role="model", parts=[types.Part.from_text(text="heyyy~")]),
+        ]
+        msgs = llm.build_openai_messages("SYS", prior, "how are you")
+        self.assertEqual(
+            msgs,
+            [
+                {"role": "system", "content": "SYS"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "heyyy~"},
+                {"role": "user", "content": "how are you"},
+            ],
+        )
+
+    def test_call_openai_chat_sync_parses_content(self) -> None:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"role": "assistant", "content": "hiii~ || missed you!"}}]
+        }
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value.post.return_value = mock_resp
+
+        with (
+            patch.object(config, "LLM_API_KEY", "sk-test-key"),
+            patch.object(config, "LLM_BASE_URL", "https://hollowapi.cv/v1"),
+            patch.object(config, "LLM_MODEL", "gpt-6.2-sol"),
+            patch("core.llm.httpx.Client", return_value=mock_client),
+        ):
+            out = llm._call_openai_chat_sync([{"role": "user", "content": "hi"}])
+            self.assertEqual(out, "hiii~ || missed you!")
+
+
 class TestLegacyMigration(unittest.TestCase):
     def test_migrates_legacy_files_without_overwriting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
