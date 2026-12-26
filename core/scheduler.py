@@ -75,14 +75,14 @@ async def exact_schedule_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
                 if current_hhmm == "08:00":
                     prompt = (
                         f"[SCHEDULED MORNING CHECK-IN at {time_label}]\n"
-                        "Send Evan a bright, sunny, motivated good-morning text (1 short text, or 2 short texts using ||). "
-                        "Sound refreshed and excited to dive into reading, coding, or projects today, ask how she slept, and only mention a class if natural."
+                        "Send Evan a polished, articulate, and motivating good-morning message as her bestie (2 to 3 well-crafted bubbles using ||). "
+                        "Share a brief, intriguing factual insight from science, engineering, or history to start the morning thoughtfully, ask how she slept, and only reference a class if natural."
                     )
                 else:
                     prompt = (
                         f"[SCHEDULED EVENING WRAP-UP at {time_label}]\n"
-                        "Send Evan a soft, cozy, winding-down evening text (1 short text, or 2 short texts using ||). "
-                        "Keep it affectionate and relaxing, hype up whatever she got through today if relevant, and gently wish her good rest."
+                        "Send Evan a calm, polished, reflective evening message as her bestie (2 to 3 well-crafted bubbles using ||). "
+                        "Acknowledge what she accomplished today if relevant, offer a thoughtful closing reflection, and encourage proper rest."
                     )
                 try:
                     reply = await ask_dm_gemini(
@@ -111,7 +111,7 @@ async def exact_schedule_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
                 prompt = (
                     f"[REQUESTED CHECK-IN at {time_label}]\n"
                     f"Evan specifically asked you to check on her now about: {r.get('reason', 'her progress')}.\n"
-                    "Send 1 to 2 short, warm, playful girlfriend check-in bubbles (use || if splitting)."
+                    "Send 2 polished, encouraging, and supportive bestie check-in bubbles (use || to separate bubbles)."
                 )
                 try:
                     reply = await ask_dm_gemini(
@@ -176,13 +176,13 @@ async def random_progress_check(context: ContextTypes.DEFAULT_TYPE) -> None:
         snapshot = build_context_snapshot(data)
         decision_prompt = (
             f"[SPONTANEOUS CHECK-IN at {time_label}]\n"
-            "Decide whether to send Evan a warm, thoughtful, engaging message right now matching the time of day "
-            "(motivated and sunny in the morning, warm and intellectually curious in the afternoon, soft and cozy late at night). "
-            "Share a genuine interesting thought, book/science/coding reflection, or sweet check-in along with a curious question.\n"
+            "Decide whether to send Evan a polished, fluent, and intellectually engaging message as her bestie matching the time of day "
+            "(clear-headed and motivated in the morning, analytical and curious in the afternoon, calm and reflective late at night). "
+            "Include a concrete, accurate factual insight from science, engineering, coding, history, or literature alongside a thoughtful question.\n"
             "RULES:\n"
             "- Never nag, scold, or bring up tutorials.\n"
-            "- If texting feels repetitive or poorly timed right now, reply strictly: SKIP\n"
-            "- Otherwise write 2 to 3 natural bubbles separated by ||."
+            "- If messaging feels repetitive or poorly timed right now, reply strictly: SKIP\n"
+            "- Otherwise write 2 to 3 well-developed bubbles separated by ||."
         )
 
         try:

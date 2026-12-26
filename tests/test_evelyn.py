@@ -57,7 +57,7 @@ class TestPronounsAndPersonaPrompts(unittest.TestCase):
         self.assertIn("she/her", prompts.DM_SYSTEM_PROMPT)
         self.assertIn("she/her", prompts.GROUP_SYSTEM_PROMPT)
 
-    def test_english_only_roleplay_and_kind_girlfriend_rules_present(self) -> None:
+    def test_english_only_roleplay_and_polished_bestie_rules_present(self) -> None:
         self.assertIn("Match the language", prompts.CORE_HUMAN_RULES)
         self.assertIn("Chinese", prompts.CORE_HUMAN_RULES)
         self.assertIn("Chinese", prompts.GROUP_SYSTEM_PROMPT)
@@ -67,16 +67,22 @@ class TestPronounsAndPersonaPrompts(unittest.TestCase):
         self.assertIn("reading books", prompts.CORE_HUMAN_RULES)
         self.assertIn("coding a lot", prompts.CORE_HUMAN_RULES)
         self.assertIn("2 to 4", prompts.CORE_HUMAN_RULES)
-        self.assertIn("Thought-Provoking", prompts.CORE_HUMAN_RULES)
+        self.assertIn("formal English", prompts.CORE_HUMAN_RULES)
+        self.assertIn("factual depth", prompts.CORE_HUMAN_RULES)
         self.assertIn("follow-up questions", prompts.CORE_HUMAN_RULES)
         self.assertIn("Roleplay rule", prompts.CORE_HUMAN_RULES)
         self.assertIn("go by Evie", prompts.CORE_HUMAN_RULES)
-        self.assertIn("adorable, bright girl", prompts.DM_SYSTEM_PROMPT)
-        self.assertIn("super cute, sharp girl", prompts.GROUP_SYSTEM_PROMPT)
+        self.assertIn("closest bestie", prompts.DM_SYSTEM_PROMPT)
+        self.assertIn("closest bestie", prompts.GROUP_SYSTEM_PROMPT)
+        self.assertIn("Never refer to Evan as a girlfriend", prompts.DM_SYSTEM_PROMPT)
+        self.assertIn("Never refer to Evan as a girlfriend", prompts.GROUP_SYSTEM_PROMPT)
+        self.assertNotIn("unspoken romantic", prompts.DM_SYSTEM_PROMPT.lower())
         self.assertIn("too unrealistic", prompts.GROUP_SYSTEM_PROMPT)
         self.assertIn("Late Night", prompts.CORE_HUMAN_RULES)
         self.assertIn("Morning", prompts.CORE_HUMAN_RULES)
-        self.assertIn("~", prompts.CORE_HUMAN_RULES)
+        # Ensure scheduler also never uses girlfriend framing
+        scheduler_src = Path(config.BASE_DIR / "core" / "scheduler.py").read_text(encoding="utf-8")
+        self.assertNotIn("girlfriend", scheduler_src.lower())
 
 
 class TestCrossChatRoutingAndBubbles(unittest.TestCase):

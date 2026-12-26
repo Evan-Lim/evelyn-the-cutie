@@ -187,7 +187,7 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
 
         if deep_think:
             try:
-                await context.bot.send_message(chat_id=chat.id, text="thinking longer~")
+                await context.bot.send_message(chat_id=chat.id, text="Thinking longer...")
                 await context.bot.send_chat_action(chat_id=chat.id, action="typing")
             except Exception:
                 pass
@@ -214,7 +214,7 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
                 combined_body = "\n".join(r[3] for r in routed).strip()
                 routed = [
                     (t_cid, t_type, t_label, combined_body),
-                    (chat.id, "dm", "DM", f"sent it over to {t_label.removeprefix('Group: ')} for you~"),
+                    (chat.id, "dm", "DM", f"I have delivered your message to {t_label.removeprefix('Group: ')}."),
                 ]
             for target_chat_id, target_type, target_label, segment_text in routed:
                 try:
@@ -254,18 +254,18 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
                         )
         except QuotaExceededError:
             await message.reply_text(
-                "we hit today's daily Gemini cap already, it resets at midnight Pacific time"
+                "We have reached today's daily API quota. It resets at midnight Pacific time."
             )
         except Exception as exc:
             logger.error("Error replying to Owner DM: %s", exc)
             err_str = str(exc)
             if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                 await message.reply_text(
-                    "give me like 10 seconds cutie, we just bumped into the per-minute limit"
+                    "Please allow a brief moment, we just reached the per-minute request limit."
                 )
             else:
                 await message.reply_text(
-                    "my brain hit a quick hiccup, try sending that again in a sec"
+                    "Something interrupted that response briefly. Please send your message again in a moment."
                 )
 
 
@@ -402,14 +402,14 @@ async def done_task_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         if 0 <= idx < len(tasks):
             tasks[idx]["done"] = True
             save_daily_tasks(today_str, tasks)
-            await update.message.reply_text(f"Checked off: {tasks[idx]['text']}. Nice work cutie")
+            await update.message.reply_text(f"Marked complete: {tasks[idx]['text']}. Well done, Evan.")
             return
         await update.message.reply_text("That task number is not on today's list.")
         return
 
     completed = complete_daily_tasks(today_str, [arg])
     if completed:
-        await update.message.reply_text("Checked off: " + ", ".join(completed) + ". Nice work cutie")
+        await update.message.reply_text("Marked complete: " + ", ".join(completed) + ". Well done, Evan.")
     else:
         await update.message.reply_text("Could not find a matching open task on today's list.")
 
@@ -572,4 +572,8 @@ async def reset_dm_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         save_shared_messages([])
         save_dm_history([])
         roleplay_tracker.reset()
-    await send_bubbles(context.bot, update.effective_chat.id, "okay fresh slate || hi again cutie~")
+    await send_bubbles(
+        context.bot,
+        update.effective_chat.id,
+        "Conversation history has been cleared. || Good to start fresh with you, Evan. What topic or question would you like to explore today?",
+    )

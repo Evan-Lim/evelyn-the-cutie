@@ -705,7 +705,7 @@ def _ask_dm_gemini_sync(
         system_instruction="\n\n".join(sys_parts),
         prior_history=prior_history,
         current_prompt=current_prompt,
-        temperature=0.85,
+        temperature=0.65,
         reasoning_effort=reasoning_effort,
     )
 
@@ -779,7 +779,7 @@ def _ask_group_gemini_sync(
         system_instruction=sys_instruction,
         prior_history=prior_history,
         current_prompt=current_prompt,
-        temperature=0.85,
+        temperature=0.65,
         reasoning_effort=reasoning_effort,
     )
 

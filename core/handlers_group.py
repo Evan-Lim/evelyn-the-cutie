@@ -342,9 +342,9 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         if is_chime_in:
             trigger_note = (
                 f"[CURRENT CHAT: {chat_label} | KL time: {kl_time_str}]\n{rp_hint}{known_chats_block}\n"
-                f"[Latest message is from {speaker_name}. Join the conversation naturally like a warm, thoughtful friend "
-                "hanging out in the group (vary freely from 1 concise bubble up to 5 rich bubbles using || if there is an interesting idea to unpack or discuss). "
-                "Only output strictly SKIP if the message is a dead-end with nothing natural to add.]"
+                f"[Latest message is from {speaker_name}. Contribute thoughtfully, fluently, and informatively "
+                "(2 to 4 polished bubbles separated by ||, up to 5 when unpacking rich factual or technical ideas). "
+                "Only output strictly SKIP if the message is a dead-end with nothing meaningful to add.]"
                 f"{bot_wrap_hint}"
             )
         else:
@@ -361,7 +361,7 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 try:
                     await context.bot.send_message(
                         chat_id=chat.id,
-                        text="thinking longer~",
+                        text="Thinking longer...",
                         reply_to_message_id=message.message_id,
                     )
                     await context.bot.send_chat_action(chat_id=chat.id, action="typing")
@@ -583,9 +583,9 @@ async def handle_bridged_bot_message(
         )
         trigger_note = (
             f"[CURRENT CHAT: {chat_label} | KL time: {kl_time_str}]\n{rp_hint}\n"
-            f"[Latest message is from peer bot {speaker_name} in the group. Chat back naturally, warmly, and playfully "
-            "(vary naturally from 1 text up to a few bubbles using || if excited or explaining something), "
-            "or output strictly SKIP if there is nothing natural to add.]"
+            f"[Latest message is from peer bot {speaker_name} in the group. Respond courteously, fluently, and informatively "
+            "(1 to 3 polished bubbles separated by || when adding substance), "
+            "or output strictly SKIP if there is nothing meaningful to add.]"
             f"{bot_wrap_hint}"
         )
 
