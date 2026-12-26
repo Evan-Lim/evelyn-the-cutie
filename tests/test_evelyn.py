@@ -676,8 +676,21 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
             patch.object(config, "LLM_MODEL", "gpt-6.2-sol"),
             patch("core.llm.httpx.Client", return_value=mock_client),
         ):
-            out = llm._call_openai_chat_sync([{"role": "user", "content": "hi"}])
+            out = llm._call_openai_chat_sync(
+                [{"role": "user", "content": "hi"}],
+                reasoning_effort="high",
+            )
             self.assertEqual(out, "hiii~ || missed you!")
+            sent_payload = mock_client.__enter__.return_value.post.call_args.kwargs["json"]
+            self.assertEqual(sent_payload.get("reasoning_effort"), "high")
+
+    def test_should_think_longer_triggers_on_explicit_or_scientific_prompts(self) -> None:
+        self.assertFalse(llm.should_think_longer("hii"))
+        self.assertFalse(llm.should_think_longer("just had lunch, how are you?"))
+        self.assertTrue(llm.should_think_longer("think longer about this one"))
+        self.assertTrue(llm.should_think_longer("why does thermal noise equal kTB in circuits?"))
+        self.assertTrue(llm.should_think_longer("derive the Laplace transform of sin(wt)"))
+        self.assertTrue(llm.should_think_longer("仔细想想为什么量子纠缠不能超光速传信息？"))
 
 
 class TestLegacyMigration(unittest.TestCase):

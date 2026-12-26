@@ -542,11 +542,50 @@ def build_openai_messages(
     return msgs
 
 
+DEEP_THINK_EXPLICIT_PATTERN = re.compile(
+    r"\b(think\s+(?:longer|deeply|hard|carefully|through)|reason\s+(?:through|about|carefully)|"
+    r"deep\s+dive|take\s+your\s+time|step\s+by\s+step|derive|prove|proof|rigorous(?:ly)?)\b"
+    r"|(?:仔细想|慢慢想|认真想|深入|推导|证明)",
+    re.IGNORECASE,
+)
+
+DEEP_THINK_TOPIC_PATTERN = re.compile(
+    r"\b(physics|quantum|relativity|thermodynamics?|entropy|calculus|integral|integrating|derivative|"
+    r"differential|eigenvalue|eigenvector|fourier|laplace|maxwell|impedance|circuit|transistor|"
+    r"semiconductor|shannon|nyquist|theorem|paradox|consciousness|philosophy|epistemology|ethics|"
+    r"algorithm|complexity|architecture|neuroscience|biology|chemistry|astronomy|astrophysics|"
+    r"cosmology|probability|statistics|bayesian|mechanism|hypothesis|information\s+theory|"
+    r"neural\s+net|logarithm|natural\s+log|why\s+does|how\s+does|what\s+if\s+we)\b"
+    r"|(?:物理|量子|微积分|电路|热力学|哲学|意识|算法|定理|公式|概率|神经|相对论)",
+    re.IGNORECASE,
+)
+
+
+def should_think_longer(text: str) -> bool:
+    """
+    Returns True when a message warrants deeper reasoning (reasoning_effort='high'):
+    - Explicit request to think longer / derive / prove / deep dive
+    - Scientific, mathematical, engineering, or philosophical inquiry
+    - Longer multi-part or thoughtful question (>=140 chars with a question mark)
+    """
+    if not text or not text.strip():
+        return False
+    cleaned = text.strip()
+    if DEEP_THINK_EXPLICIT_PATTERN.search(cleaned):
+        return True
+    if DEEP_THINK_TOPIC_PATTERN.search(cleaned) and (len(cleaned) >= 24 or "?" in cleaned or "？" in cleaned):
+        return True
+    if len(cleaned) >= 140 and ("?" in cleaned or "？" in cleaned):
+        return True
+    return False
+
+
 def _call_openai_chat_sync(
     messages: list[dict[str, str]],
     *,
-    temperature: float = 0.9,
+    temperature: float = 0.85,
     json_mode: bool = False,
+    reasoning_effort: str | None = None,
 ) -> str:
     if not config.LLM_API_KEY:
         raise RuntimeError("LLM_API_KEY is not configured in environment or .env")
@@ -563,12 +602,16 @@ def _call_openai_chat_sync(
     }
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
 
-    with httpx.Client(timeout=60.0) as http:
+    timeout_sec = 120.0 if reasoning_effort == "high" else 60.0
+    with httpx.Client(timeout=timeout_sec) as http:
         resp = http.post(url, headers=headers, json=payload)
-        if json_mode and resp.status_code == 400:
-            # Fallback for relays/models that reject response_format
+        if resp.status_code == 400 and (json_mode or reasoning_effort):
+            # Fallback if a relay/model rejects response_format or reasoning_effort
             payload.pop("response_format", None)
+            payload.pop("reasoning_effort", None)
             resp = http.post(url, headers=headers, json=payload)
         resp.raise_for_status()
         data = resp.json()
@@ -590,11 +633,17 @@ def _generate_chat_reply_sync(
     system_instruction: str,
     prior_history: list[types.Content],
     current_prompt: str,
-    temperature: float = 0.9,
+    temperature: float = 0.85,
+    reasoning_effort: str | None = None,
 ) -> str:
     if config.LLM_PROVIDER == "openai":
         msgs = build_openai_messages(system_instruction, prior_history, current_prompt)
-        return _call_openai_chat_sync(msgs, temperature=temperature, json_mode=False)
+        return _call_openai_chat_sync(
+            msgs,
+            temperature=temperature,
+            json_mode=False,
+            reasoning_effort=reasoning_effort,
+        )
 
     client = get_client()
     chat = client.chats.create(
@@ -618,6 +667,7 @@ def _ask_dm_gemini_sync(
     messages: list[dict[str, Any]] | None = None,
     current_chat_id: int | None = None,
     background_context: str = "",
+    reasoning_effort: str | None = None,
 ) -> str:
     stream = load_shared_messages() if messages is None else messages
     dm_cid = config.OWNER_USER_ID if current_chat_id is None else current_chat_id
@@ -656,6 +706,7 @@ def _ask_dm_gemini_sync(
         prior_history=prior_history,
         current_prompt=current_prompt,
         temperature=0.85,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -665,6 +716,7 @@ async def ask_dm_gemini(
     messages: list[dict[str, Any]] | None = None,
     current_chat_id: int | None = None,
     background_context: str = "",
+    reasoning_effort: str | None = None,
     qm: QuotaManager | None = None,
 ) -> str:
     manager = qm or quota_manager
@@ -677,6 +729,7 @@ async def ask_dm_gemini(
         messages=messages,
         current_chat_id=current_chat_id,
         background_context=background_context,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -689,6 +742,7 @@ def _ask_group_gemini_sync(
     current_chat_id: int | None = None,
     participant_directory: str = "",
     trigger_note: str = "",
+    reasoning_effort: str | None = None,
 ) -> str:
     if current_chat_id is not None:
         group_only = [m for m in messages if m.get("chat_id") == current_chat_id]
@@ -726,6 +780,7 @@ def _ask_group_gemini_sync(
         prior_history=prior_history,
         current_prompt=current_prompt,
         temperature=0.85,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -736,6 +791,7 @@ async def ask_group_gemini(
     participant_directory: str = "",
     trigger_note: str = "",
     is_chime_in: bool = False,
+    reasoning_effort: str | None = None,
     qm: QuotaManager | None = None,
 ) -> str | None:
     manager = qm or quota_manager
@@ -749,6 +805,7 @@ async def ask_group_gemini(
         current_chat_id=current_chat_id,
         participant_directory=participant_directory,
         trigger_note=trigger_note,
+        reasoning_effort=reasoning_effort,
     )
 
 

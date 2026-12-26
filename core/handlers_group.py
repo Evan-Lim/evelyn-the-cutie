@@ -26,6 +26,7 @@ from core.llm import (
     detect_explicit_cross_chat_target,
     parse_routed_messages,
     send_bubbles,
+    should_think_longer,
 )
 from core.quota import quota_manager
 from core.roleplay import roleplay_tracker
@@ -352,8 +353,21 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"[Trigger: {trigger}. Latest message is from {speaker_name}.]{bot_wrap_hint}"
             )
 
+        deep_think = (not is_chime_in or user.id == config.OWNER_USER_ID) and should_think_longer(raw_text)
+        reasoning_effort = "high" if deep_think else "low"
+
         try:
-            if not is_chime_in:
+            if deep_think:
+                try:
+                    await context.bot.send_message(
+                        chat_id=chat.id,
+                        text="thinking longer~",
+                        reply_to_message_id=message.message_id,
+                    )
+                    await context.bot.send_chat_action(chat_id=chat.id, action="typing")
+                except Exception:
+                    pass
+            elif not is_chime_in:
                 try:
                     await context.bot.send_chat_action(chat_id=chat.id, action="typing")
                 except Exception:
@@ -365,6 +379,7 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 participant_directory=directory,
                 trigger_note=trigger_note,
                 is_chime_in=is_chime_in,
+                reasoning_effort=reasoning_effort,
             )
         except Exception as exc:
             # Stay completely quiet in groups on 429 / API hiccups

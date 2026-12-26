@@ -22,6 +22,7 @@ from core.llm import (
     is_cross_chat_followup_send,
     parse_routed_messages,
     send_bubbles,
+    should_think_longer,
 )
 from core.quota import quota_manager
 from core.roleplay import roleplay_tracker
@@ -181,11 +182,22 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         else:
             routing_ctx = ""
 
+        deep_think = should_think_longer(raw_text)
+        reasoning_effort = "high" if deep_think else "low"
+
+        if deep_think:
+            try:
+                await context.bot.send_message(chat_id=chat.id, text="thinking longer~")
+                await context.bot.send_chat_action(chat_id=chat.id, action="typing")
+            except Exception:
+                pass
+
         try:
             reply = await ask_dm_gemini(
                 messages=shared_messages,
                 current_chat_id=chat.id,
                 background_context=f"{rp_hint}{routing_ctx}\n{snapshot}",
+                reasoning_effort=reasoning_effort,
             )
             routed = parse_routed_messages(
                 reply,
