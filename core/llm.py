@@ -674,7 +674,7 @@ def _call_openai_chat_sync(
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
 
-    timeout_sec = 75.0 if reasoning_effort == "high" else 35.0
+    timeout_sec = 95.0 if reasoning_effort == "high" else 60.0
     retryable_statuses = {429, 500, 502, 503, 504}
     max_attempts = 2
     last_exc: Exception | None = None
