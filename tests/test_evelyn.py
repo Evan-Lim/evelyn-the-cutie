@@ -760,6 +760,52 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
         self.assertEqual(second_msg["text"], "Fallback Gemini reply.")
         self.assertNotIn("reply_to_message_id", second_msg)
 
+    def test_openai_retries_transient_429_before_succeeding(self) -> None:
+        resp_429 = MagicMock()
+        resp_429.status_code = 429
+        resp_429.headers = {"Retry-After": "1"}
+        resp_429.text = '{"error":"rate limited"}'
+
+        resp_200 = MagicMock()
+        resp_200.status_code = 200
+        resp_200.headers = {}
+        resp_200.json.return_value = {
+            "choices": [{"message": {"role": "assistant", "content": "Recovered on retry."}}]
+        }
+
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value.post.side_effect = [resp_429, resp_200]
+
+        with (
+            patch.object(config, "LLM_API_KEY", "sk-test-key"),
+            patch.object(config, "LLM_BASE_URL", "https://hollowapi.cv/v1"),
+            patch.object(config, "LLM_MODEL", "gpt-6.2-sol"),
+            patch("core.llm.httpx.Client", return_value=mock_client),
+            patch("core.llm.time.sleep") as mock_sleep,
+        ):
+            out = llm._call_openai_chat_sync([{"role": "user", "content": "hi"}])
+            self.assertEqual(out, "Recovered on retry.")
+            self.assertEqual(mock_client.__enter__.return_value.post.call_count, 2)
+            mock_sleep.assert_called_once()
+
+    def test_shared_history_enforces_char_budget(self) -> None:
+        long_msgs = []
+        for i in range(20):
+            long_msgs.append(
+                {
+                    "time_label": "10:00 PM",
+                    "chat_label": "DM",
+                    "speaker": "Evan" if i % 2 == 0 else "Evelyn",
+                    "role": "owner" if i % 2 == 0 else "evelyn",
+                    "text": ("x" * 500) + f"_{i}",
+                    "reply_to": None,
+                }
+            )
+        history = llm.build_shared_gemini_history(long_msgs, max_chars=2500)
+        total_chars = sum(len(item.parts[0].text) for item in history)
+        self.assertLess(total_chars, 4000)
+        self.assertIn("_19", history[-1].parts[0].text)
+
 
 class TestLegacyMigration(unittest.TestCase):
     def test_migrates_legacy_files_without_overwriting(self) -> None:

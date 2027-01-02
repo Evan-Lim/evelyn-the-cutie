@@ -8,6 +8,7 @@ import json
 import logging
 import random
 import re
+import time
 from typing import Any
 
 from google import genai
@@ -498,15 +499,29 @@ def build_shared_gemini_history(
     messages: list[dict[str, Any]],
     *,
     max_messages: int | None = None,
+    max_chars: int | None = None,
 ) -> list[types.Content]:
     """
     Converts raw chronological messages (DM + groups) into a strictly alternating Gemini history.
     - Consecutive non-Evelyn messages are merged into a single role='user' Content block.
     - Evelyn messages map to role='model' (consecutive ones merged if any).
+    - Enforces a character budget (default config.MAX_CONTEXT_CHARS) so long replies never bloat payloads.
     - Guarantees the first element is always role='user'.
     """
     limit = config.MAX_SHARED_CONTEXT_MESSAGES if max_messages is None else max_messages
     window = messages[-limit:] if limit > 0 else list(messages)
+
+    char_budget = config.MAX_CONTEXT_CHARS if max_chars is None else max_chars
+    if char_budget > 0 and len(window) > 4:
+        trimmed: list[dict[str, Any]] = []
+        used_chars = 0
+        for entry in reversed(window):
+            entry_len = len((entry.get("text") or "").strip()) + 64
+            if trimmed and len(trimmed) >= 4 and (used_chars + entry_len) > char_budget:
+                break
+            trimmed.append(entry)
+            used_chars += entry_len
+        window = list(reversed(trimmed))
 
     coalesced: list[tuple[str, list[str]]] = []
     for entry in window:
@@ -660,15 +675,65 @@ def _call_openai_chat_sync(
         payload["reasoning_effort"] = reasoning_effort
 
     timeout_sec = 120.0 if reasoning_effort == "high" else 60.0
+    retryable_statuses = {429, 500, 502, 503, 504}
+    max_attempts = 3
+    last_exc: Exception | None = None
+    data: dict[str, Any] = {}
+
     with httpx.Client(timeout=timeout_sec) as http:
-        resp = http.post(url, headers=headers, json=payload)
-        if resp.status_code == 400 and (json_mode or reasoning_effort):
-            # Fallback if a relay/model rejects response_format or reasoning_effort
-            payload.pop("response_format", None)
-            payload.pop("reasoning_effort", None)
-            resp = http.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+        for attempt in range(1, max_attempts + 1):
+            try:
+                resp = http.post(url, headers=headers, json=payload)
+                if resp.status_code == 400 and (json_mode or reasoning_effort):
+                    # Fallback if a relay/model rejects response_format or reasoning_effort
+                    payload.pop("response_format", None)
+                    payload.pop("reasoning_effort", None)
+                    resp = http.post(url, headers=headers, json=payload)
+
+                if resp.status_code in retryable_statuses and attempt < max_attempts:
+                    retry_after_raw = (resp.headers.get("Retry-After") or "").strip()
+                    try:
+                        delay = min(8.0, max(1.0, float(retry_after_raw)))
+                    except ValueError:
+                        delay = float(2 * attempt)
+                    logger.warning(
+                        "OpenAI model (%s) returned HTTP %s on attempt %d/%d; retrying in %.1fs (%s)",
+                        config.LLM_MODEL,
+                        resp.status_code,
+                        attempt,
+                        max_attempts,
+                        delay,
+                        (resp.text or "")[:160].replace("\n", " "),
+                    )
+                    time.sleep(delay)
+                    continue
+
+                if resp.status_code >= 400:
+                    snippet = (resp.text or "")[:200].replace("\n", " ")
+                    raise RuntimeError(
+                        f"HTTP {resp.status_code} from {url}: {snippet}"
+                    )
+                data = resp.json()
+                last_exc = None
+                break
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if attempt < max_attempts:
+                    delay = float(2 * attempt)
+                    logger.warning(
+                        "OpenAI model (%s) transport/timeout error on attempt %d/%d (%s); retrying in %.1fs",
+                        config.LLM_MODEL,
+                        attempt,
+                        max_attempts,
+                        exc,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+
+    if last_exc is not None:
+        raise last_exc
 
     choices = data.get("choices") or []
     if not choices:

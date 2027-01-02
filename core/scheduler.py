@@ -164,6 +164,18 @@ async def random_progress_check(context: ContextTypes.DEFAULT_TYPE) -> None:
         if random.random() > config.RANDOM_CHECK_CHANCE:
             return
 
+        # Avoid piling up unanswered spontaneous check-ins when Evan is away
+        shared = load_shared_messages()
+        dm_msgs = [m for m in shared if m.get("chat_id") == config.OWNER_USER_ID or m.get("chat_type") == "dm"]
+        unanswered = 0
+        for entry in reversed(dm_msgs):
+            if entry.get("role") == "evelyn":
+                unanswered += 1
+            else:
+                break
+        if unanswered >= config.MAX_UNANSWERED_RANDOM_CHECKINS:
+            return
+
         today_str = now.strftime("%Y-%m-%d")
         data = await fetch_autumn_data(now)
 

@@ -66,6 +66,7 @@ MAX_GROUP_STORED_MESSAGES: int = 40
 MAX_GROUP_CONTEXT_MESSAGES: int = 28
 MAX_SHARED_STORED_MESSAGES: int = 80
 MAX_SHARED_CONTEXT_MESSAGES: int = 50
+MAX_CONTEXT_CHARS: int = int(os.getenv("MAX_CONTEXT_CHARS", "12000"))
 MAX_BUBBLES: int = 5
 
 # Gemini Free-Tier Quota Protection (500 RPD / 15 RPM / 250k TPM)
@@ -78,6 +79,7 @@ RPM_SOFT_CAP: int = int(os.getenv("RPM_SOFT_CAP", "12"))
 TICK_INTERVAL_SECONDS: int = 1200  # 20 minutes between spontaneous check-in rolls
 RANDOM_CHECK_CHANCE: float = 0.45
 COOLDOWN_MINUTES: int = 15
+MAX_UNANSWERED_RANDOM_CHECKINS: int = 2
 
 # Group Trigger & Active Human Participation Tuning
 GROUP_REPLY_COOLDOWN_SECONDS: float = 4.0
