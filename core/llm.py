@@ -674,9 +674,9 @@ def _call_openai_chat_sync(
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
 
-    timeout_sec = 120.0 if reasoning_effort == "high" else 60.0
+    timeout_sec = 75.0 if reasoning_effort == "high" else 35.0
     retryable_statuses = {429, 500, 502, 503, 504}
-    max_attempts = 3
+    max_attempts = 2
     last_exc: Exception | None = None
     data: dict[str, Any] = {}
 
@@ -693,9 +693,9 @@ def _call_openai_chat_sync(
                 if resp.status_code in retryable_statuses and attempt < max_attempts:
                     retry_after_raw = (resp.headers.get("Retry-After") or "").strip()
                     try:
-                        delay = min(8.0, max(1.0, float(retry_after_raw)))
+                        delay = min(5.0, max(1.0, float(retry_after_raw)))
                     except ValueError:
-                        delay = float(2 * attempt)
+                        delay = 2.0
                     logger.warning(
                         "OpenAI model (%s) returned HTTP %s on attempt %d/%d; retrying in %.1fs (%s)",
                         config.LLM_MODEL,
@@ -718,17 +718,14 @@ def _call_openai_chat_sync(
                 break
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
-                if attempt < max_attempts:
-                    delay = float(2 * attempt)
+                if attempt < max_attempts and "reasoning_effort" in payload:
+                    # If reasoning_effort stalled upstream, retry once without it before falling back
+                    payload.pop("reasoning_effort", None)
                     logger.warning(
-                        "OpenAI model (%s) transport/timeout error on attempt %d/%d (%s); retrying in %.1fs",
+                        "OpenAI model (%s) timed out with reasoning_effort; retrying once without it (%s)",
                         config.LLM_MODEL,
-                        attempt,
-                        max_attempts,
                         exc,
-                        delay,
                     )
-                    time.sleep(delay)
                     continue
                 raise
 

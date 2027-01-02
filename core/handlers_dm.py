@@ -183,7 +183,7 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             routing_ctx = ""
 
         deep_think = should_think_longer(raw_text)
-        reasoning_effort = "high" if deep_think else "low"
+        reasoning_effort = "high" if deep_think else None
 
         if deep_think:
             try:

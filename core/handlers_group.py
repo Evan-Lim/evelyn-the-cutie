@@ -354,7 +354,7 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
             )
 
         deep_think = (not is_chime_in or user.id == config.OWNER_USER_ID) and should_think_longer(raw_text)
-        reasoning_effort = "high" if deep_think else "low"
+        reasoning_effort = "high" if deep_think else None
 
         try:
             if deep_think:
